@@ -1,0 +1,8 @@
+packages:
+  - "packages/*"
+  - "desktop"
+  - "mobile"
+
+onlyBuiltDependencies:
+  - electron
+  - esbuild

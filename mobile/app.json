@@ -1,0 +1,37 @@
+{
+  "expo": {
+    "name": "OpenSpeak",
+    "slug": "openspeak",
+    "scheme": "openspeak",
+    "icon": "./assets/icon.png",
+    "splash": {
+      "image": "./assets/icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#FAF4E8"
+    },
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "backgroundColor": "#FAF4E8",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.echophase.openspeak",
+      "infoPlist": {
+        "NSMicrophoneUsageDescription": "OpenSpeak needs microphone access for real-time voice conversations with your AI language tutor."
+      }
+    },
+    "android": {
+      "package": "com.openspeak.app",
+      "permissions": ["RECORD_AUDIO"]
+    },
+    "plugins": [
+      [
+        "expo-audio",
+        {
+          "microphonePermission": "OpenSpeak needs microphone access for real-time voice conversations with your AI language tutor."
+        }
+      ],
+      "expo-secure-store"
+    ]
+  }
+}

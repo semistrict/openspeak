@@ -1,0 +1,375 @@
+import { SELF } from "cloudflare:test";
+import { expect, it } from "vite-plus/test";
+import { signJwt } from "../src/auth/crypto.ts";
+import type { OpenSpeakState } from "../src/types.ts";
+
+const TEST_JWT_SECRET = "test-jwt-secret-for-vitest-only-do-not-use-in-prod";
+
+async function makeBearer(user: {
+	sub: string;
+	email: string;
+	role: "admin" | "member";
+}): Promise<Record<string, string>> {
+	const token = await signJwt(user, TEST_JWT_SECRET);
+	return { Authorization: `Bearer ${token}` };
+}
+
+it("exposes public /health and blocks unauthenticated API requests with 401", async () => {
+	const healthRes = await SELF.fetch("https://example.com/health");
+	expect(healthRes.status).toBe(200);
+	const body = (await healthRes.json()) as {
+		ok: boolean;
+		authRequired: boolean;
+		authMode: string;
+		authModes: string[];
+		bouncerIssuer: string;
+		inviteOnly: boolean;
+		emailFrom: string;
+		models: { realtime: string; subagent: string; transcription: string; tts: string };
+	};
+	expect(body.ok).toBe(true);
+	expect(body.authRequired).toBe(true);
+	expect(body.authMode).toBe("bouncer");
+	expect(body.authModes).toEqual(["bouncer", "magic-link"]);
+	expect(body.bouncerIssuer).toBe("https://bouncer.semistrict.com");
+	expect(body.emailFrom).toBe("login@mail.semistrict.com");
+	expect(body.models.realtime).toBe("gpt-realtime-2.1");
+	expect(body.models.subagent).toBe("gpt-6.2-sol");
+	expect(body.models.transcription).toBe("gpt-transcribe");
+	expect(body.models.tts).toBe("gpt-realtime-2.1-mini");
+
+	const stateRes = await SELF.fetch("https://example.com/state");
+	expect(stateRes.status).toBe(401);
+
+	const sessionRes = await SELF.fetch("https://example.com/session", { method: "POST" });
+	expect(sessionRes.status).toBe(401);
+
+	const invitesRes = await SELF.fetch("https://example.com/admin/invites");
+	expect(invitesRes.status).toBe(401);
+});
+
+it("enforces invite-only magic-link requests via Cloudflare Email Sending", async () => {
+	// Stranger gets 403
+	const strangerRes = await SELF.fetch("https://example.com/auth/request", {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify({ email: "stranger@evil.example" }),
+	});
+	expect(strangerRes.status).toBe(403);
+
+	// Invited admin receives magic link + 6-digit code via env.EMAIL.send
+	const invitedRes = await SELF.fetch("https://example.com/auth/request", {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify({ email: "ramon@echophase.com" }),
+	});
+	expect(invitedRes.status).toBe(200);
+	const payload = (await invitedRes.json()) as { ok: boolean; email: string };
+	expect(payload.ok).toBe(true);
+	expect(payload.email).toBe("ramon@echophase.com");
+});
+
+it("isolates each user in their own Durable Object and supports live invite/revocation", async () => {
+	const adminHeaders = await makeBearer({
+		sub: "usr_admin_ramon",
+		email: "ramon@echophase.com",
+		role: "admin",
+	});
+
+	// Admin writes personal state to their DO
+	const writeRes = await SELF.fetch("https://example.com/state/meta", {
+		method: "POST",
+		headers: { "Content-Type": "application/json", ...adminHeaders },
+		body: JSON.stringify({ learningLanguage: "Japanese", activeVoice: "harema" }),
+	});
+	expect(writeRes.status).toBe(200);
+
+	const msgRes = await SELF.fetch("https://example.com/state/message", {
+		method: "POST",
+		headers: { "Content-Type": "application/json", ...adminHeaders },
+		body: JSON.stringify({
+			id: "m1",
+			role: "assistant",
+			text: "おはようございます！",
+			timestamp: 1_700_000_000_000,
+			fullTranslation: "Good morning!",
+		}),
+	});
+	expect(msgRes.status).toBe(200);
+
+	// Admin invites friend@example.com
+	const inviteRes = await SELF.fetch("https://example.com/admin/invites", {
+		method: "POST",
+		headers: { "Content-Type": "application/json", ...adminHeaders },
+		body: JSON.stringify({ email: "friend@example.com", role: "member" }),
+	});
+	expect(inviteRes.status).toBe(200);
+
+	const friendHeaders = await makeBearer({
+		sub: "usr_member_friend",
+		email: "friend@example.com",
+		role: "member",
+	});
+
+	// Friend tries to spoof session param/header to read Admin's DO -> still gets ONLY their own empty DO!
+	const friendStateRes = await SELF.fetch(
+		"https://example.com/state?session=usr_admin_ramon",
+		{
+			headers: {
+				...friendHeaders,
+				"X-OpenSpeak-Session": "usr_admin_ramon",
+			},
+		},
+	);
+	expect(friendStateRes.status).toBe(200);
+	const friendState = (await friendStateRes.json()) as OpenSpeakState;
+	expect(friendState.sessionId).toBe("usr_member_friend");
+	expect(friendState.messages).toHaveLength(0);
+	expect(friendState.learningLanguage).toBeNull();
+
+	// Friend cannot manage invites
+	const friendAdminAttempt = await SELF.fetch("https://example.com/admin/invites", {
+		headers: friendHeaders,
+	});
+	expect(friendAdminAttempt.status).toBe(403);
+
+	// Admin revokes friend -> friend's existing JWT is rejected immediately!
+	const revokeRes = await SELF.fetch("https://example.com/admin/invites", {
+		method: "DELETE",
+		headers: { "Content-Type": "application/json", ...adminHeaders },
+		body: JSON.stringify({ email: "friend@example.com" }),
+	});
+	expect(revokeRes.status).toBe(200);
+
+	const revokedAccess = await SELF.fetch("https://example.com/state", {
+		headers: friendHeaders,
+	});
+	expect(revokedAccess.status).toBe(403);
+});
+
+it("keeps ambient TV-show context across short pauses and auto-resets after >1 hour of silence", async () => {
+	const headers = await makeBearer({
+		sub: "usr_ambient_test",
+		email: "ramon@echophase.com",
+		role: "admin",
+	});
+	const t0 = Date.now();
+
+	const u1 = await SELF.fetch("https://example.com/ambient/utterance", {
+		method: "POST",
+		headers: { "Content-Type": "application/json", ...headers },
+		body: JSON.stringify({ text: "Detective: The train leaves at midnight.", timestamp: t0 }),
+	});
+	expect(u1.status).toBe(200);
+
+	const u2 = await SELF.fetch("https://example.com/ambient/utterance", {
+		method: "POST",
+		headers: { "Content-Type": "application/json", ...headers },
+		body: JSON.stringify({
+			text: "Suspect: I never bought a ticket!",
+			timestamp: t0 + 15 * 60_000,
+		}),
+	});
+	expect(u2.status).toBe(200);
+	const b2 = (await u2.json()) as {
+		autoResetTriggered: boolean;
+		ambient: { utterances: Array<{ text: string }> };
+	};
+	expect(b2.autoResetTriggered).toBe(false);
+	expect(b2.ambient.utterances).toHaveLength(2);
+
+	// >60 min gap -> pi-durable ambient subagent auto-resets
+	const u3 = await SELF.fetch("https://example.com/ambient/utterance", {
+		method: "POST",
+		headers: { "Content-Type": "application/json", ...headers },
+		body: JSON.stringify({
+			text: "News anchor: Welcome to the evening broadcast.",
+			timestamp: t0 + 95 * 60_000,
+		}),
+	});
+	expect(u3.status).toBe(200);
+	const b3 = (await u3.json()) as {
+		autoResetTriggered: boolean;
+		ambient: { utterances: Array<{ text: string }>; resetCount: number };
+	};
+	expect(b3.autoResetTriggered).toBe(true);
+	expect(b3.ambient.resetCount).toBe(1);
+	expect(b3.ambient.utterances).toHaveLength(1);
+});
+
+it("fires the Durable Object alarm automatically when ambient context is older than 1 hour", async () => {
+	const headers = await makeBearer({
+		sub: "usr_alarm_test",
+		email: "ramon@echophase.com",
+		role: "admin",
+	});
+	const staleTs = Date.now() - 65 * 60_000;
+
+	const u1 = await SELF.fetch("https://example.com/ambient/utterance", {
+		method: "POST",
+		headers: { "Content-Type": "application/json", ...headers },
+		body: JSON.stringify({ text: "Old show dialogue from over an hour ago.", timestamp: staleTs }),
+	});
+	expect(u1.status).toBe(200);
+
+	const stateRes = await SELF.fetch("https://example.com/state", { headers });
+	expect(stateRes.status).toBe(200);
+	const state = (await stateRes.json()) as OpenSpeakState;
+	expect(state.ambient.utterances).toHaveLength(0);
+	expect(state.ambient.resetCount).toBeGreaterThanOrEqual(1);
+});
+
+it("persists learner profile, proficiency seed, stealth FSRS-5 production credit, and preserves pedagogy across /state/clear", async () => {
+	// Unauthenticated pedagogy routes must return 401
+	for (const path of ["/state/pedagogy", "/profile", "/srs/due", "/briefings"]) {
+		const unauth = await SELF.fetch(`https://example.com${path}`);
+		expect(unauth.status).toBe(401);
+	}
+
+	const headers = await makeBearer({
+		sub: "usr_pedagogy_e2e",
+		email: "ramon@echophase.com",
+		role: "admin",
+	});
+
+	// Set active language to Japanese
+	const metaRes = await SELF.fetch("https://example.com/state/meta", {
+		method: "POST",
+		headers: { "Content-Type": "application/json", ...headers },
+		body: JSON.stringify({ learningLanguage: "Japanese" }),
+	});
+	expect(metaRes.status).toBe(200);
+
+	// Update learner profile with interests, conversational islands, and self-reported B1 seed
+	const profileRes = await SELF.fetch("https://example.com/profile", {
+		method: "POST",
+		headers: { "Content-Type": "application/json", ...headers },
+		body: JSON.stringify({
+			displayName: "Ramon",
+			occupation: "Systems engineer",
+			replaceInterests: ["distributed systems", "pour-over coffee"],
+			replaceHobbies: ["bouldering"],
+			languageKey: "japanese",
+			languageGoal: "Discuss architecture trade-offs naturally",
+			correctionStyle: "gentle_recast",
+			selfReportedCefr: "B1",
+			addIsland: {
+				languageKey: "japanese",
+				title: "Explaining distributed databases",
+				topic: "Describing consensus, durability, and latency trade-offs",
+				keyPhrases: ["分散システム", "遅延を減らす"],
+			},
+		}),
+	});
+	expect(profileRes.status).toBe(200);
+	const profilePayload = (await profileRes.json()) as {
+		ok: boolean;
+		profile: {
+			displayName?: string;
+			occupation?: string;
+			interests: string[];
+			hobbies: string[];
+			islands: Array<{ title: string }>;
+		};
+		proficiencyByLanguage: Record<string, { cefr: string; selfReportedCefr?: string | null }>;
+		pedagogyVersion: number;
+	};
+	expect(profilePayload.ok).toBe(true);
+	expect(profilePayload.profile.occupation).toBe("Systems engineer");
+	expect(profilePayload.profile.interests).toContain("pour-over coffee");
+	expect(profilePayload.profile.hobbies).toContain("bouldering");
+	expect(profilePayload.profile.islands).toHaveLength(1);
+	expect(profilePayload.proficiencyByLanguage.japanese?.cefr).toBe("B1");
+	expect(profilePayload.proficiencyByLanguage.japanese?.selfReportedCefr).toBe("B1");
+	const vAfterProfile = profilePayload.pedagogyVersion;
+	expect(vAfterProfile).toBeGreaterThan(0);
+
+	// Capture a phrase via press-and-hold SRS capture
+	const captureRes = await SELF.fetch("https://example.com/srs/capture", {
+		method: "POST",
+		headers: { "Content-Type": "application/json", ...headers },
+		body: JSON.stringify({
+			language: "Japanese",
+			phrase: "分散システム",
+			translation: "distributed systems",
+			source: "phrase_hold",
+		}),
+	});
+	expect(captureRes.status).toBe(200);
+	const captureBody = (await captureRes.json()) as {
+		ok: boolean;
+		item: { id: string; phrase: string; reps: number };
+		pedagogyVersion: number;
+	};
+	expect(captureBody.ok).toBe(true);
+	expect(captureBody.item.phrase).toBe("分散システム");
+	expect(captureBody.pedagogyVersion).toBeGreaterThan(vAfterProfile);
+
+	// User produces the phrase naturally in conversation -> 0-LLM stealth FSRS-5 production credit
+	const turnTs = Date.now() + 5_000;
+	const msgRes = await SELF.fetch("https://example.com/state/message", {
+		method: "POST",
+		headers: { "Content-Type": "application/json", ...headers },
+		body: JSON.stringify({
+			id: "u-srs-1",
+			role: "user",
+			text: "仕事で分散システムを作っています。",
+			timestamp: turnTs,
+		}),
+	});
+	expect(msgRes.status).toBe(200);
+
+	// Verify pedagogy snapshot shows production credit and intact profile/proficiency
+	const pedRes = await SELF.fetch("https://example.com/state/pedagogy", { headers });
+	expect(pedRes.status).toBe(200);
+	const ped = (await pedRes.json()) as {
+		profile: { interests: string[] };
+		proficiencyByLanguage: Record<string, { cefr: string; totalUserTurns: number }>;
+		lexicalItems: Array<{ phrase: string; reps: number; lastProducedAt?: number | null }>;
+		pedagogyVersion: number;
+	};
+	expect(ped.profile.interests).toContain("distributed systems");
+	expect(ped.proficiencyByLanguage.japanese?.totalUserTurns).toBe(1);
+	const tracked = ped.lexicalItems.find((i) => i.phrase === "分散システム");
+	expect(tracked).toBeDefined();
+	expect(tracked?.reps).toBeGreaterThanOrEqual(1);
+	expect(tracked?.lastProducedAt).toBe(turnTs);
+
+	// Briefings list & missing audio 404
+	const briefingsRes = await SELF.fetch("https://example.com/briefings?language=japanese", {
+		headers,
+	});
+	expect(briefingsRes.status).toBe(200);
+	const briefingsBody = (await briefingsRes.json()) as { briefings: unknown[] };
+	expect(briefingsBody.briefings).toEqual([]);
+
+	const missingAudio = await SELF.fetch("https://example.com/briefings/does-not-exist/audio", {
+		headers,
+	});
+	expect(missingAudio.status).toBe(404);
+
+	// Default /state/clear removes chat messages but PRESERVES profile, proficiency, and lexical items
+	const clearRes = await SELF.fetch("https://example.com/state/clear", {
+		method: "POST",
+		headers: { "Content-Type": "application/json", ...headers },
+		body: JSON.stringify({}),
+	});
+	expect(clearRes.status).toBe(200);
+	const clearedState = ((await clearRes.json()) as { state: OpenSpeakState }).state;
+	expect(clearedState.messages).toHaveLength(0);
+	expect(clearedState.profile?.occupation).toBe("Systems engineer");
+	expect(clearedState.proficiencyByLanguage?.japanese?.cefr).toBe("B1");
+	expect(clearedState.lexicalItems?.length).toBeGreaterThanOrEqual(1);
+
+	// Explicit resetPedagogy: true clears durable pedagogy tables
+	const hardClearRes = await SELF.fetch("https://example.com/state/clear", {
+		method: "POST",
+		headers: { "Content-Type": "application/json", ...headers },
+		body: JSON.stringify({ resetPedagogy: true }),
+	});
+	expect(hardClearRes.status).toBe(200);
+	const hardCleared = ((await hardClearRes.json()) as { state: OpenSpeakState }).state;
+	expect(hardCleared.profile?.interests).toEqual([]);
+	expect(Object.keys(hardCleared.proficiencyByLanguage ?? {})).toHaveLength(0);
+	expect(hardCleared.lexicalItems ?? []).toHaveLength(0);
+});
