@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { isWebRuntime } from '../platform/webBridge';
-import { CloseIcon } from './Icons';
+import { ChevronIcon, CloseIcon } from './Icons';
 import {
   addInvite,
   EMPTY_LEARNER_PROFILE,
@@ -137,9 +137,19 @@ export function SettingsModal({
   const [logPath, setLogPath] = useState('');
   const [recentLogs, setRecentLogs] = useState('');
   const [showLogs, setShowLogs] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
 
   const hasServerUrl = config.tokenServerUrl.trim().length > 0;
   const activeVoice = chat.activeVoice || resolveVoiceForLanguage(chat.learningLanguage, config);
+  const isRawUserId = Boolean(authUser?.email.startsWith('usr_'));
+  const displayAccountTitle = authUser
+    ? isRawUserId
+      ? 'Bouncer Account'
+      : authUser.email
+    : '';
+  const displayInitial = authUser
+    ? (isRawUserId ? 'B' : authUser.email.trim()[0] || 'U').toUpperCase()
+    : '?';
 
   useEffect(() => {
     void window.openspeak.getLogPath().then(setLogPath);
@@ -388,122 +398,61 @@ export function SettingsModal({
   return (
     <div className="sheet-backdrop" onClick={onClose}>
       <div className="sheet" onClick={e => e.stopPropagation()}>
+        <div className="sheet-grabber-wrap" aria-hidden="true">
+          <div className="sheet-grabber" />
+        </div>
         <div className="sheet-header">
-          <span className="sheet-title">Settings</span>
-          <button className="icon-btn" onClick={onClose} aria-label="Close settings">
+          <span className="sheet-title">Account &amp; Settings</span>
+          <button
+            type="button"
+            className="sheet-close-btn"
+            onClick={onClose}
+            aria-label="Close settings"
+          >
             <CloseIcon size={12} />
           </button>
         </div>
 
         <div className="sheet-body">
           {hasServerUrl ? (
-            <div className="card sun">
-              <div className="card-title-row">
-                <span className="card-title">Account</span>
-                <span className="badge">
-                  {authUser
-                    ? authUser.provider === 'bouncer'
-                      ? `Bouncer · ${authUser.role}`
-                      : authUser.role
-                    : 'Bouncer Login'}
-                </span>
-              </div>
-
+            <div className="card account-hero-card">
               {authUser ? (
-                <>
-                  <div className="kv-row">
-                    <span className="kv-k">Signed in</span>
-                    <span className="kv-v">{authUser.email}</span>
+                <div className="account-hero-row">
+                  <div className="account-avatar" aria-hidden="true">
+                    {displayInitial}
                   </div>
-                  <div className="btn-row">
-                    <button className="btn-pill" onClick={onSignOut}>
-                      Sign Out
-                    </button>
-                  </div>
-
-                  {authUser.role === 'admin' ? (
-                    <div
-                      style={{
-                        borderTop: '1.5px solid #1C1917',
-                        paddingTop: 8,
-                        marginTop: 4,
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: 6,
-                      }}
-                    >
-                      <span className="card-title">Invite Allowlist ({invites.length})</span>
-                      <div className="btn-row" style={{ flexWrap: 'nowrap' }}>
-                        <input
-                          className="field"
-                          style={{ flex: 1, height: 34 }}
-                          placeholder="friend@example.com"
-                          value={inviteEmail}
-                          onChange={e => setInviteEmail(e.target.value)}
-                          onKeyDown={e => {
-                            if (e.key === 'Enter') {
-                              void handleAddInvite();
-                            }
-                          }}
-                        />
-                        <button
-                          className="btn-pill sun"
-                          disabled={inviteBusy || !inviteEmail.trim()}
-                          onClick={() => void handleAddInvite()}
-                        >
-                          Invite
-                        </button>
-                      </div>
-                      {invites.map(inv => (
-                        <div key={inv.email} className="kv-row">
-                          <span className="kv-v" style={{ textAlign: 'left' }}>
-                            {inv.email} ({inv.role})
-                          </span>
-                          {inv.email !== authUser.email ? (
-                            <button
-                              className="btn-pill danger"
-                              style={{ height: 26, fontSize: 11 }}
-                              disabled={inviteBusy}
-                              onClick={() => void handleRemoveInvite(inv.email)}
-                            >
-                              Revoke
-                            </button>
-                          ) : null}
-                        </div>
-                      ))}
+                  <div className="account-identity">
+                    <div className="account-name-row">
+                      <span className="account-name" title={authUser.email}>
+                        {displayAccountTitle}
+                      </span>
+                      <span className="badge">{authUser.role}</span>
                     </div>
-                  ) : null}
-                </>
+                    <span className="account-sub">
+                      {isRawUserId
+                        ? `ID ${authUser.email.slice(0, 14)}…`
+                        : authUser.provider === 'bouncer'
+                          ? 'Signed in via Bouncer'
+                          : 'Signed in'}
+                    </span>
+                  </div>
+                  <button type="button" className="btn-pill account-signout-btn" onClick={onSignOut}>
+                    Sign Out
+                  </button>
+                </div>
               ) : (
                 <>
+                  <div className="card-title-row">
+                    <span className="card-title">Account</span>
+                    <span className="badge">Bouncer</span>
+                  </div>
                   {bouncerSession ? (
-                    <div
-                      style={{
-                        background: '#FFFDF8',
-                        border: '2px solid #1C1917',
-                        borderRadius: 14,
-                        padding: '10px 12px',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: 8,
-                        alignItems: 'center',
-                        textAlign: 'center',
-                      }}
-                    >
+                    <div className="bouncer-code-box">
                       <span className="kv-k">Confirm this code on Bouncer</span>
-                      <div
-                        style={{
-                          fontFamily: 'var(--font-mono)',
-                          fontSize: 22,
-                          fontWeight: 800,
-                          letterSpacing: '0.14em',
-                          color: '#1C1917',
-                        }}
-                      >
-                        {bouncerSession.userCode}
-                      </div>
+                      <div className="bouncer-code-val">{bouncerSession.userCode}</div>
                       <div className="btn-row" style={{ justifyContent: 'center' }}>
                         <button
+                          type="button"
                           className="btn-pill sun"
                           onClick={() =>
                             void window.openspeak.openExternal(
@@ -514,6 +463,7 @@ export function SettingsModal({
                           Open Bouncer
                         </button>
                         <button
+                          type="button"
                           className="btn-pill"
                           onClick={() => {
                             setBouncerSession(null);
@@ -527,7 +477,9 @@ export function SettingsModal({
                   ) : (
                     <div className="btn-row">
                       <button
+                        type="button"
                         className="btn-pill coral"
+                        style={{ width: '100%', height: 40, fontSize: 13.5 }}
                         disabled={bouncerBusy}
                         onClick={() => void handleStartBouncerLogin()}
                       >
@@ -536,63 +488,57 @@ export function SettingsModal({
                     </div>
                   )}
 
-                  <div
-                    style={{
-                      borderTop: '1.5px dashed rgba(28, 25, 23, 0.25)',
-                      paddingTop: 8,
-                      marginTop: 4,
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 6,
-                    }}
-                  >
-                    <span className="kv-k">Or sign in with email code</span>
-                    <input
-                      className="field"
-                      type="email"
-                      placeholder="you@example.com"
-                      value={emailInput}
-                      onChange={e => setEmailInput(e.target.value)}
-                      onKeyDown={e => {
-                        if (e.key === 'Enter') {
-                          void handleSendMagicLink();
-                        }
-                      }}
-                    />
-                    <div className="btn-row">
-                      <button
-                        className="btn-pill sun"
-                        disabled={authBusy}
-                        onClick={() => void handleSendMagicLink()}
-                      >
-                        {authBusy ? 'Sending…' : codeSentTo ? 'Resend Link & Code' : 'Send Magic Link'}
-                      </button>
-                    </div>
-                  </div>
-
-                  {codeSentTo ? (
-                    <>
+                  {!isWebRuntime() ? (
+                    <div className="email-fallback-box">
+                      <span className="kv-k">Or sign in with email code</span>
                       <input
-                        className="field"
-                        inputMode="numeric"
-                        maxLength={6}
-                        placeholder="6-digit code from email"
-                        value={codeInput}
-                        onChange={e => setCodeInput(e.target.value)}
+                        className="field field-compact"
+                        type="email"
+                        placeholder="you@example.com"
+                        value={emailInput}
+                        onChange={e => setEmailInput(e.target.value)}
                         onKeyDown={e => {
                           if (e.key === 'Enter') {
-                            void handleVerifyCode();
+                            void handleSendMagicLink();
                           }
                         }}
                       />
-                      <button
-                        className="btn-pill coral"
-                        disabled={authBusy || codeInput.trim().length < 6}
-                        onClick={() => void handleVerifyCode()}
-                      >
-                        {authBusy ? 'Verifying…' : 'Verify Code & Sign In'}
-                      </button>
-                    </>
+                      <div className="btn-row">
+                        <button
+                          type="button"
+                          className="btn-pill sun"
+                          disabled={authBusy}
+                          onClick={() => void handleSendMagicLink()}
+                        >
+                          {authBusy ? 'Sending…' : codeSentTo ? 'Resend Link & Code' : 'Send Magic Link'}
+                        </button>
+                      </div>
+                      {codeSentTo ? (
+                        <>
+                          <input
+                            className="field field-compact"
+                            inputMode="numeric"
+                            maxLength={6}
+                            placeholder="6-digit code from email"
+                            value={codeInput}
+                            onChange={e => setCodeInput(e.target.value)}
+                            onKeyDown={e => {
+                              if (e.key === 'Enter') {
+                                void handleVerifyCode();
+                              }
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="btn-pill coral"
+                            disabled={authBusy || codeInput.trim().length < 6}
+                            onClick={() => void handleVerifyCode()}
+                          >
+                            {authBusy ? 'Verifying…' : 'Verify Code & Sign In'}
+                          </button>
+                        </>
+                      ) : null}
+                    </div>
                   ) : null}
                 </>
               )}
@@ -608,7 +554,7 @@ export function SettingsModal({
 
           <div className="card learning-card">
             <div className="card-title-row">
-              <span className="card-title">My Learning &amp; Profile</span>
+              <span className="card-title">Learning &amp; Voice</span>
               <span className="cefr-sticker">
                 {chat.learningLanguage
                   ? `${chat.learningLanguage}${activeProficiency ? ` · ${activeProficiency.cefr}` : ''}`
@@ -632,7 +578,7 @@ export function SettingsModal({
               </div>
             ) : null}
 
-            {activeProficiency ? (
+            {activeProficiency && activeProficiency.assessedUserTurns > 0 ? (
               <div className="subskills-list">
                 {subSkillRows.map(row => {
                   const pct = Math.max(4, Math.min(100, Math.round((row.score / 6) * 100)));
@@ -661,7 +607,7 @@ export function SettingsModal({
 
             {chat.learningLanguage ? (
               <div className="profile-group">
-                <span className="profile-label">Starting / Override Level</span>
+                <span className="profile-label">Level</span>
                 <div className="cefr-picker-row">
                   {SELF_REPORT_CEFR_OPTIONS.map(level => {
                     const isSelected = selectedCefr === level;
@@ -684,6 +630,48 @@ export function SettingsModal({
                 </div>
               </div>
             ) : null}
+
+            {onChangeVoiceInputMode ? (
+              <div className="profile-group">
+                <span className="profile-label">Voice Input</span>
+                <div className="style-pills-row">
+                  <button
+                    type="button"
+                    className={`style-pill-btn ${voiceInputMode === 'ptt' ? 'active' : ''}`}
+                    onClick={() => onChangeVoiceInputMode('ptt')}
+                  >
+                    Push-to-Talk
+                  </button>
+                  <button
+                    type="button"
+                    className={`style-pill-btn ${voiceInputMode === 'vad' ? 'active' : ''}`}
+                    onClick={() => onChangeVoiceInputMode('vad')}
+                  >
+                    Hands-Free
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
+            <div className="profile-group">
+              <span className="profile-label">Correction Style</span>
+              <div className="style-pills-row">
+                {CORRECTION_STYLE_OPTIONS.map(opt => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    className={`style-pill-btn ${correctionStyle === opt.value ? 'active' : ''}`}
+                    onClick={() => {
+                      setCorrectionStyle(opt.value);
+                      setProfileDirty(true);
+                      setProfileSavedMsg(null);
+                    }}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
 
             <div className="profile-divider" />
             <span className="card-title">About You</span>
@@ -738,11 +726,11 @@ export function SettingsModal({
                 <button
                   type="button"
                   className="btn-pill sun"
-                  style={{ height: 34, padding: '0 12px' }}
+                  style={{ height: 36, padding: '0 14px', flexShrink: 0 }}
                   disabled={!interestInput.trim() || interests.length >= 20}
                   onClick={handleAddInterest}
                 >
-                  +
+                  Add
                 </button>
               </div>
             </div>
@@ -763,66 +751,26 @@ export function SettingsModal({
               </div>
             ) : null}
 
-            {onChangeVoiceInputMode ? (
-              <div className="profile-group">
-                <span className="profile-label">Voice Input</span>
-                <div className="style-pills-row">
-                  <button
-                    type="button"
-                    className={`style-pill-btn ${voiceInputMode === 'ptt' ? 'active' : ''}`}
-                    onClick={() => onChangeVoiceInputMode('ptt')}
-                  >
-                    Push-to-Talk
-                  </button>
-                  <button
-                    type="button"
-                    className={`style-pill-btn ${voiceInputMode === 'vad' ? 'active' : ''}`}
-                    onClick={() => onChangeVoiceInputMode('vad')}
-                  >
-                    Hands-Free
-                  </button>
-                </div>
+            {profileDirty || interestInput.trim() || profileSavedMsg ? (
+              <div className="profile-save-row">
+                <button
+                  type="button"
+                  className="btn-pill mint"
+                  style={{ height: 32, fontSize: 12 }}
+                  disabled={profileSaving || (!profileDirty && !interestInput.trim())}
+                  onClick={() => void handleSaveProfileClick()}
+                >
+                  {profileSaving ? 'Saving…' : 'Save Profile'}
+                </button>
+                {profileSavedMsg ? (
+                  <span className="profile-saved-note">{profileSavedMsg}</span>
+                ) : null}
               </div>
             ) : null}
 
-            <div className="profile-group">
-              <span className="profile-label">Correction Style</span>
-              <div className="style-pills-row">
-                {CORRECTION_STYLE_OPTIONS.map(opt => (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    className={`style-pill-btn ${correctionStyle === opt.value ? 'active' : ''}`}
-                    onClick={() => {
-                      setCorrectionStyle(opt.value);
-                      setProfileDirty(true);
-                      setProfileSavedMsg(null);
-                    }}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="profile-save-row">
-              <button
-                type="button"
-                className="btn-pill mint"
-                style={{ height: 30, fontSize: 11.5 }}
-                disabled={profileSaving || (!profileDirty && !interestInput.trim())}
-                onClick={() => void handleSaveProfileClick()}
-              >
-                {profileSaving ? 'Saving…' : 'Save Profile'}
-              </button>
-              {profileSavedMsg ? (
-                <span className="profile-saved-note">{profileSavedMsg}</span>
-              ) : null}
-            </div>
-
             {otherProficiencies.length > 0 ? (
               <div className="other-langs-row">
-                <span className="profile-label">Other languages:</span>
+                <span className="profile-label">Other languages</span>
                 <div className="chips-wrap">
                   {otherProficiencies.map(p => (
                     <span key={p.languageKey} className="other-lang-badge">
@@ -832,60 +780,6 @@ export function SettingsModal({
                 </div>
               </div>
             ) : null}
-          </div>
-
-          <div className="card">
-            <div className="card-title-row">
-              <span className="card-title">Durable Context Harness</span>
-              <button
-                className="btn-pill"
-                style={{ height: 26, fontSize: 11 }}
-                disabled={isCompressing || chat.messages.length < 4}
-                onClick={onCompressNow}
-              >
-                {isCompressing ? 'Compressing…' : 'Compress Now'}
-              </button>
-            </div>
-            <div className="kv-row">
-              <span className="kv-k">Stored Turns</span>
-              <span className="kv-v">{chat.messages.length}</span>
-            </div>
-            <div className="kv-row">
-              <span className="kv-k">Compressed Turns</span>
-              <span className="kv-v">
-                {chat.memory.compressedUpToIndex} ({chat.memory.compressionCount}x)
-              </span>
-            </div>
-            <div className="kv-row">
-              <span className="kv-k">Ambient Context</span>
-              <span className="kv-v">{chat.ambient.utterances.length} lines</span>
-            </div>
-          </div>
-
-          <div className="card">
-            <span className="card-title">Model Config (.env)</span>
-            <div className="kv-row">
-              <span className="kv-k">Server</span>
-              <span className="kv-v">
-                {hasServerUrl ? config.tokenServerUrl.replace(/^https?:\/\//, '') : 'Direct OpenAI'}
-              </span>
-            </div>
-            <div className="kv-row">
-              <span className="kv-k">Realtime</span>
-              <span className="kv-v">{config.realtimeModel}</span>
-            </div>
-            <div className="kv-row">
-              <span className="kv-k">Active Voice</span>
-              <span className="kv-v">{activeVoice}</span>
-            </div>
-            <div className="kv-row">
-              <span className="kv-k">Sub-Agents</span>
-              <span className="kv-v">{config.sceneDesignerModel}</span>
-            </div>
-            <div className="kv-row">
-              <span className="kv-k">Transcription</span>
-              <span className="kv-v">{config.transcriptionModel}</span>
-            </div>
           </div>
 
           {!hasServerUrl ? (
@@ -901,36 +795,152 @@ export function SettingsModal({
             </div>
           ) : null}
 
-          <div className="card">
-            <div className="card-title-row">
-              <span className="card-title">Diagnostic Logs</span>
-              <div className="btn-row">
-                <button
-                  className="btn-pill"
-                  style={{ height: 26, fontSize: 11 }}
-                  onClick={() => {
-                    if (showLogs) {
-                      void window.openspeak.readRecentLogs(80).then(setRecentLogs);
-                    } else {
-                      setShowLogs(true);
-                    }
-                  }}
-                >
-                  {showLogs ? 'Refresh' : 'View Logs'}
-                </button>
-              </div>
-            </div>
-            {logPath ? (
-              <div style={{ fontSize: 10.5, fontFamily: 'var(--font-mono)', color: 'var(--ink-soft)', wordBreak: 'break-all' }}>
-                {logPath}
+          <div className="advanced-accordion">
+            <button
+              type="button"
+              className="advanced-toggle-btn"
+              onClick={() => setShowAdvanced(prev => !prev)}
+              aria-expanded={showAdvanced}
+            >
+              <span>Advanced &amp; Diagnostics</span>
+              <ChevronIcon size={14} direction={showAdvanced ? 'up' : 'down'} />
+            </button>
+
+            {showAdvanced ? (
+              <div className="advanced-body">
+                {hasServerUrl && authUser?.role === 'admin' ? (
+                  <div className="card">
+                    <span className="card-title">Email Invite Allowlist ({invites.length})</span>
+                    <div className="btn-row" style={{ flexWrap: 'nowrap' }}>
+                      <input
+                        className="field field-compact"
+                        style={{ flex: 1 }}
+                        placeholder="friend@example.com"
+                        value={inviteEmail}
+                        onChange={e => setInviteEmail(e.target.value)}
+                        onKeyDown={e => {
+                          if (e.key === 'Enter') {
+                            void handleAddInvite();
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="btn-pill sun"
+                        style={{ height: 34, flexShrink: 0 }}
+                        disabled={inviteBusy || !inviteEmail.trim()}
+                        onClick={() => void handleAddInvite()}
+                      >
+                        Invite
+                      </button>
+                    </div>
+                    {invites.map(inv => (
+                      <div key={inv.email} className="kv-row">
+                        <span className="kv-v" style={{ textAlign: 'left' }}>
+                          {inv.email} ({inv.role})
+                        </span>
+                        {inv.email !== authUser.email ? (
+                          <button
+                            type="button"
+                            className="btn-pill danger"
+                            style={{ height: 26, fontSize: 11, flexShrink: 0 }}
+                            disabled={inviteBusy}
+                            onClick={() => void handleRemoveInvite(inv.email)}
+                          >
+                            Revoke
+                          </button>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+
+                <div className="card">
+                  <div className="card-title-row">
+                    <span className="card-title">Memory &amp; Context</span>
+                    <button
+                      type="button"
+                      className="btn-pill"
+                      style={{ height: 26, fontSize: 11 }}
+                      disabled={isCompressing || chat.messages.length < 4}
+                      onClick={onCompressNow}
+                    >
+                      {isCompressing ? 'Compressing…' : 'Compress Now'}
+                    </button>
+                  </div>
+                  <div className="kv-row">
+                    <span className="kv-k">Stored Turns</span>
+                    <span className="kv-v">{chat.messages.length}</span>
+                  </div>
+                  <div className="kv-row">
+                    <span className="kv-k">Compressed Turns</span>
+                    <span className="kv-v">
+                      {chat.memory.compressedUpToIndex} ({chat.memory.compressionCount}x)
+                    </span>
+                  </div>
+                  <div className="kv-row">
+                    <span className="kv-k">Ambient Lines</span>
+                    <span className="kv-v">{chat.ambient.utterances.length}</span>
+                  </div>
+                </div>
+
+                <div className="card">
+                  <span className="card-title">Runtime &amp; Models</span>
+                  <div className="kv-row">
+                    <span className="kv-k">Server</span>
+                    <span className="kv-v">
+                      {hasServerUrl
+                        ? config.tokenServerUrl.replace(/^https?:\/\//, '')
+                        : 'Direct OpenAI'}
+                    </span>
+                  </div>
+                  <div className="kv-row">
+                    <span className="kv-k">Realtime</span>
+                    <span className="kv-v">{config.realtimeModel}</span>
+                  </div>
+                  <div className="kv-row">
+                    <span className="kv-k">Voice</span>
+                    <span className="kv-v">{activeVoice}</span>
+                  </div>
+                  <div className="kv-row">
+                    <span className="kv-k">Subagents</span>
+                    <span className="kv-v">{config.sceneDesignerModel}</span>
+                  </div>
+                  <div className="kv-row">
+                    <span className="kv-k">Transcription</span>
+                    <span className="kv-v">{config.transcriptionModel}</span>
+                  </div>
+                </div>
+
+                <div className="card">
+                  <div className="card-title-row">
+                    <span className="card-title">Diagnostic Logs</span>
+                    <button
+                      type="button"
+                      className="btn-pill"
+                      style={{ height: 26, fontSize: 11 }}
+                      onClick={() => {
+                        if (showLogs) {
+                          void window.openspeak.readRecentLogs(80).then(setRecentLogs);
+                        } else {
+                          setShowLogs(true);
+                        }
+                      }}
+                    >
+                      {showLogs ? 'Refresh' : 'View Logs'}
+                    </button>
+                  </div>
+                  {logPath ? <div className="log-path-text">{logPath}</div> : null}
+                  {showLogs ? <div className="log-box">{recentLogs || '(no log lines yet)'}</div> : null}
+                </div>
               </div>
             ) : null}
-            {showLogs ? <div className="log-box">{recentLogs || '(no log lines yet)'}</div> : null}
           </div>
         </div>
 
         <div className="sheet-footer">
           <button
+            type="button"
             className="btn-pill danger"
             onClick={() => {
               onClearChat();
@@ -940,6 +950,7 @@ export function SettingsModal({
             Clear Chat
           </button>
           <button
+            type="button"
             className="btn-pill coral"
             onClick={() => {
               onSaveApiKey(draftKey);
@@ -949,7 +960,7 @@ export function SettingsModal({
               onClose();
             }}
           >
-            Done
+            {profileDirty || interestInput.trim() ? 'Save & Done' : 'Done'}
           </button>
         </div>
       </div>

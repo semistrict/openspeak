@@ -878,9 +878,10 @@ html, body, #root {
 
 /* Settings Sheet Overlay */
 .sheet-backdrop {
-  position: fixed;
+  position: absolute;
   inset: 0;
-  background: rgba(28, 25, 23, 0.45);
+  background: rgba(28, 25, 23, 0.48);
+  backdrop-filter: blur(2px);
   z-index: 60;
   display: flex;
   align-items: flex-end;
@@ -889,33 +890,69 @@ html, body, #root {
 
 .sheet {
   width: 100%;
-  max-height: 90vh;
-  background: var(--surface);
+  max-height: 92%;
+  background: var(--bg);
   border-top: 2.5px solid var(--ink);
   border-top-left-radius: 24px;
   border-top-right-radius: 24px;
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  box-shadow: 0 -8px 28px rgba(28, 25, 23, 0.18);
+}
+
+.sheet-grabber-wrap {
+  display: flex;
+  justify-content: center;
+  padding: 8px 0 2px;
+  background: var(--surface);
+}
+
+.sheet-grabber {
+  width: 38px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(28, 25, 23, 0.22);
 }
 
 .sheet-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 14px 16px;
-  background: var(--sun-soft);
+  padding: 6px 16px 12px;
+  background: var(--surface);
   border-bottom: 2px solid var(--ink);
 }
 
 .sheet-title {
   font-family: var(--font-display);
   font-size: 17px;
-  font-weight: 800;
+  font-weight: 900;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+}
+
+.sheet-close-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  border: 2px solid var(--ink);
+  box-shadow: 0 2px 0 var(--ink);
+  background: var(--bg);
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.sheet-close-btn:active {
+  transform: translateY(2px);
+  box-shadow: 0 0 0 var(--ink);
 }
 
 .sheet-body {
-  padding: 14px 16px 18px;
+  padding: 14px 14px 20px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -923,17 +960,153 @@ html, body, #root {
 }
 
 .card {
-  border-radius: 16px;
+  border-radius: 18px;
   border: 2px solid var(--ink);
-  background: var(--bg);
+  background: var(--surface);
+  padding: 13px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-shadow: 0 3px 0 var(--ink);
+}
+
+.card.sun,
+.account-hero-card {
+  background: var(--sun-soft);
+}
+
+.account-hero-row {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+}
+
+.account-avatar {
+  width: 40px;
+  height: 40px;
+  border-radius: 999px;
+  border: 2px solid var(--ink);
+  box-shadow: 0 2px 0 var(--ink);
+  background: var(--coral);
+  color: #ffffff;
+  font-family: var(--font-display);
+  font-size: 17px;
+  font-weight: 900;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.account-identity {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.account-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.account-name {
+  font-family: var(--font-display);
+  font-size: 14.5px;
+  font-weight: 800;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.account-sub {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-soft);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.account-signout-btn {
+  flex-shrink: 0;
+  height: 32px;
+  padding: 0 12px;
+  font-size: 11.5px;
+  background: var(--surface);
+}
+
+.bouncer-code-box {
+  background: var(--surface);
+  border: 2px solid var(--ink);
+  border-radius: 14px;
   padding: 12px;
   display: flex;
   flex-direction: column;
   gap: 8px;
+  align-items: center;
+  text-align: center;
 }
 
-.card.sun {
-  background: var(--sun-soft);
+.bouncer-code-val {
+  font-family: var(--font-mono);
+  font-size: 22px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  color: var(--ink);
+}
+
+.email-fallback-box {
+  border-top: 1.5px dashed rgba(28, 25, 23, 0.25);
+  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.advanced-accordion {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.advanced-toggle-btn {
+  width: 100%;
+  height: 40px;
+  padding: 0 14px;
+  border-radius: 14px;
+  border: 2px dashed rgba(28, 25, 23, 0.45);
+  background: rgba(255, 253, 248, 0.65);
+  color: var(--ink-soft);
+  font-family: var(--font-display);
+  font-size: 12.5px;
+  font-weight: 800;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+}
+
+.advanced-toggle-btn:hover {
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.log-path-text {
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  color: var(--ink-soft);
+  word-break: break-all;
 }
 
 .card-title-row {
@@ -978,20 +1151,26 @@ html, body, #root {
   font-weight: 700;
   color: var(--ink);
   text-align: right;
-  word-break: break-all;
+  word-break: break-word;
+  max-width: 65%;
 }
 
 .field {
   width: 100%;
   height: 40px;
-  padding: 0 11px;
+  padding: 0 12px;
   border-radius: 12px;
   border: 2px solid var(--ink);
-  background: var(--surface);
-  font-family: var(--font-mono);
+  background: var(--bg);
+  font-family: var(--font-body);
   font-size: 13px;
   color: var(--ink);
   outline: none;
+}
+
+.field:focus {
+  background: #ffffff;
+  box-shadow: 0 0 0 2px var(--sun);
 }
 
 .btn-row {
@@ -1016,6 +1195,7 @@ html, body, #root {
 }
 
 .btn-pill.sun { background: var(--sun); }
+.btn-pill.mint { background: var(--mint-soft); }
 .btn-pill.coral { background: var(--coral); color: #ffffff; }
 .btn-pill.danger { background: var(--danger-soft); color: var(--danger); }
 .btn-pill:disabled { opacity: 0.45; cursor: not-allowed; }
@@ -1036,13 +1216,14 @@ html, body, #root {
 }
 
 .sheet-footer {
-  padding: 12px 16px 16px;
+  padding: 12px 16px max(16px, env(safe-area-inset-bottom));
   border-top: 2px solid var(--ink);
   background: var(--surface);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  flex-shrink: 0;
 }
 
 /* Clickable Header Language + CEFR Pill */
@@ -1750,28 +1931,28 @@ html[data-platform="web"] .phrase-popover {
 }
 
 .field.field-compact {
-  height: 34px;
+  height: 36px;
   font-family: var(--font-body);
-  font-size: 12.5px;
-  border-radius: 10px;
+  font-size: 13px;
+  border-radius: 11px;
 }
 
 .cefr-picker-row {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
 }
 
 .cefr-pick-btn {
   flex: 1;
-  height: 28px;
+  height: 32px;
   border-radius: 999px;
   border: 1.5px solid var(--ink);
-  box-shadow: 0 1.5px 0 var(--ink);
+  box-shadow: 0 2px 0 var(--ink);
   background: var(--bg);
   color: var(--ink);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 800;
   cursor: pointer;
 }
@@ -1818,14 +1999,14 @@ html[data-platform="web"] .phrase-popover {
 
 .style-pill-btn {
   flex: 1;
-  height: 30px;
+  height: 34px;
   border-radius: 999px;
   border: 1.5px solid var(--ink);
   box-shadow: 0 2px 0 var(--ink);
   background: var(--bg);
   color: var(--ink);
   font-family: var(--font-display);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 800;
   cursor: pointer;
 }
