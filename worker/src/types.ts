@@ -266,12 +266,50 @@ export const EMPTY_LEARNER_PROFILE: LearnerProfile = {
 	updatedAt: 0,
 };
 
+export interface LearningScene {
+	id: string;
+	title: string;
+	settingDescription: string;
+	language: string;
+	designedByModel: string;
+	createdAt: number;
+	palette: {
+		skyTop: string;
+		skyBottom: string;
+		groundColor: string;
+		accentColor: string;
+	};
+	ambientProps: Array<{
+		id: string;
+		emoji: string;
+		x: number;
+		y: number;
+		scale: number;
+		animation: string;
+		speed: string;
+	}>;
+	items: Array<{
+		id: string;
+		emoji: string;
+		targetWord: string;
+		translation: string;
+		phonetic: string;
+		examplePhrase: string;
+		x: number;
+		y: number;
+		accentColor: string;
+		animation: string;
+		speed: string;
+		state: string;
+	}>;
+}
+
 export interface OpenSpeakState {
 	sessionId: string;
 	learningLanguage: string | null;
 	activeVoice: string;
 	messages: StoredMessage[];
-	activeScene: Record<string, unknown> | null;
+	activeScene: LearningScene | null;
 	memory: ConversationMemory;
 	ambient: AmbientContextState;
 	rootConversationId: number;

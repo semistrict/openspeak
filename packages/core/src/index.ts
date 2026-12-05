@@ -7,4 +7,5 @@ export * from './agents/sceneDesigner';
 export * from './agents/phraseMapper';
 export * from './harness/contextHarness';
 export * from './harness/ambientHarness';
+export * from './sync/rpcClient';
 export * from './sync/doClient';

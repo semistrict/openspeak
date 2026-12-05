@@ -103,7 +103,8 @@ export function ChatView({
       return (
         !t.startsWith('[Scene ') &&
         !t.startsWith('[Tapped scene ') &&
-        !t.startsWith('[Briefing ')
+        !t.startsWith('[Briefing ') &&
+        !t.startsWith('[Onboarding ')
       );
     });
     const items: TimelineItem[] = visibleMessages.map((message, idx) => ({
@@ -263,7 +264,13 @@ export function ChatView({
         }
       }
       setPendingMapMessageId(null);
+      return;
     }
+    // Safety timeout so the loading popover can never stay hung indefinitely on transient network errors
+    const timer = window.setTimeout(() => {
+      setPendingMapMessageId(curr => (curr === pendingMapMessageId ? null : curr));
+    }, 14_000);
+    return () => window.clearTimeout(timer);
   }, [messages, pendingMapMessageId]);
 
   const handleClickPhrase = (

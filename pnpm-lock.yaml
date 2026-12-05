@@ -162,7 +162,11 @@ importers:
         specifier: ^7.0.2
         version: 7.0.2
 
-  packages/core: {}
+  packages/core:
+    dependencies:
+      capnweb:
+        specifier: ^0.13.1
+        version: 0.13.1
 
 packages:
 
@@ -2444,6 +2448,9 @@ packages:
 
   caniuse-lite@1.0.30001829:
     resolution: {integrity: sha512-FeVvlaVr3r+cdHIYXyZhtVkqroSYjYaoNxItxQNjusurUE+IqODawDsbzk02HJgi2RdKiaGGFm+EKbXku+yITg==}
+
+  capnweb@0.13.1:
+    resolution: {integrity: sha512-JEE/MYKv41blYv5MGGzKiT3DT4qz00AQ+NsmPSdVFVSKuy2/ggUI4aDGJO+jEvAXNXuZURoxo7hCfx+VKbM32g==}
 
   chalk@2.4.2:
     resolution: {integrity: sha512-Mti+f9lpJNcwF4tWV8/OrTTtF1gZi+f8FqlyAdouralcFWFQWF2+NgCHShjkCb+IFBLq9buZwE1xckQU4peSuQ==}
@@ -8175,6 +8182,8 @@ snapshots:
   camelcase@6.3.0: {}
 
   caniuse-lite@1.0.30001829: {}
+
+  capnweb@0.13.1: {}
 
   chalk@2.4.2:
     dependencies:

@@ -1,4 +1,5 @@
 import { DurableObject, env } from "cloudflare:workers";
+import { newWorkersRpcResponse, RpcTarget } from "capnweb";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
@@ -12,7 +13,7 @@ import {
 	type Wake,
 } from "@earendil-works/pi-durable";
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
-import { AuthDO } from "./auth/AuthDO.ts";
+import { AuthDO, type InviteRow } from "./auth/AuthDO.ts";
 import {
 	DEFAULT_BOUNCER_ISSUER,
 	exchangeBouncerWebCode,
@@ -23,12 +24,13 @@ import {
 	verifyPkceCookie,
 	type BouncerConfig,
 } from "./auth/bouncer.ts";
-import { verifyJwt } from "./auth/crypto.ts";
+import { verifyJwt, type AuthJwtClaims } from "./auth/crypto.ts";
 import {
-	buildBriefingAudioResponse,
+	buildRangeAudioResponse,
 	generateListeningBriefing,
 	listBriefings,
 	markBriefingListened,
+	readBriefingAudio,
 } from "./pedagogy/briefingGenerator.ts";
 import {
 	createProficiencyExtension,
@@ -68,9 +70,15 @@ import type {
 	CefrLevel,
 	ContextualTranslation,
 	ConversationMemory,
+	LanguageProficiency,
+	LearnerProfile,
 	LearnerProfilePatch,
+	LearningScene,
+	LexicalItem,
 	LexicalSource,
+	ListeningBriefing,
 	OpenSpeakState,
+	PedagogySnapshot,
 	PhraseMapping,
 	StoredMessage,
 } from "./types.ts";
@@ -228,10 +236,11 @@ export class OpenSpeakDO extends DurableObject<Env> {
 		return (this.env.OPENAI_API_BASE_URL || "https://api.openai.com/v1").replace(/\/+$/, "");
 	}
 
-	#resolveApiKey(request?: Request): string {
-		const headerKey = request?.headers.get("x-openai-api-key")?.trim();
-		if (headerKey) {
-			return headerKey;
+	#resolveApiKey(apiKeyOverride?: string): string {
+		const trimmedOverride = apiKeyOverride?.trim();
+		if (trimmedOverride) {
+			this.#requestApiKey = trimmedOverride;
+			return trimmedOverride;
 		}
 		if (this.#requestApiKey) {
 			return this.#requestApiKey;
@@ -461,7 +470,7 @@ export class OpenSpeakDO extends DurableObject<Env> {
 			learningLanguage,
 			activeVoice,
 			messages,
-			activeScene: activeSceneRaw ? (JSON.parse(activeSceneRaw) as Record<string, unknown>) : null,
+			activeScene: activeSceneRaw ? (JSON.parse(activeSceneRaw) as LearningScene) : null,
 			memory: memoryRaw
 				? { ...DEFAULT_MEMORY, ...(JSON.parse(memoryRaw) as Partial<ConversationMemory>) }
 				: { ...DEFAULT_MEMORY },
@@ -476,25 +485,27 @@ export class OpenSpeakDO extends DurableObject<Env> {
 		};
 	}
 
-	async #proxyStructuredChat(
-		request: Request,
+	async #runStructuredChatInternal(
 		body: {
 			model?: string;
 			systemPrompt?: string;
 			userPrompt?: string;
-			schema?: Record<string, unknown>;
+			schemaJson?: string;
 			messageId?: string;
 		},
 		options: { wrapAnswer?: boolean; persistPhrases?: boolean } = {},
-	): Promise<Response> {
-		const apiKey = this.#resolveApiKey(request);
+		apiKeyOverride?: string,
+	): Promise<string> {
+		const apiKey = this.#resolveApiKey(apiKeyOverride);
 		if (!apiKey) {
-			return errorResponse(
+			throw new Error(
 				"OPENAI_API_KEY is not configured on the Cloudflare Worker (or pass X-OpenAI-Api-Key).",
-				401,
 			);
 		}
 
+		const parsedSchema = body.schemaJson
+			? (JSON.parse(body.schemaJson) as Record<string, unknown>)
+			: undefined;
 		const resolvedModel = body.model || this.env.OPENAI_SUBAGENT_MODEL || "gpt-6.2-sol";
 		const response = await fetch(`${this.#getBaseUrl()}/chat/completions`, {
 			method: "POST",
@@ -511,8 +522,8 @@ export class OpenSpeakDO extends DurableObject<Env> {
 					{ role: "system", content: body.systemPrompt ?? "" },
 					{ role: "user", content: body.userPrompt ?? "" },
 				],
-				response_format: body.schema
-					? { type: "json_schema", json_schema: body.schema }
+				response_format: parsedSchema
+					? { type: "json_schema", json_schema: parsedSchema }
 					: undefined,
 			}),
 		});
@@ -523,12 +534,12 @@ export class OpenSpeakDO extends DurableObject<Env> {
 		};
 
 		if (!response.ok) {
-			return errorResponse(payload.error?.message ?? "OpenAI request failed", response.status);
+			throw new Error(payload.error?.message ?? `OpenAI request failed (${response.status})`);
 		}
 
 		const content = payload.choices?.[0]?.message?.content;
 		if (!content) {
-			return errorResponse("Model returned empty content", 502);
+			throw new Error("OpenAI returned empty content.");
 		}
 
 		if (options.persistPhrases && body.messageId) {
@@ -551,704 +562,981 @@ export class OpenSpeakDO extends DurableObject<Env> {
 		}
 
 		if (options.wrapAnswer) {
-			return jsonResponse({ answer: content });
+			return JSON.stringify({ answer: content });
 		}
-		return new Response(content, {
-			status: 200,
-			headers: {
-				"Content-Type": "application/json",
-				...CORS_HEADERS,
-			},
+		return content;
+	}
+
+	#setUserContext(userId?: string): void {
+		const trimmed = userId?.trim();
+		if (trimmed) {
+			this.#sessionId = trimmed;
+		}
+	}
+
+	// ---- Workers RPC methods (per-user SQLite Durable Object) ----
+
+	async getState(userId?: string): Promise<OpenSpeakState> {
+		this.#setUserContext(userId);
+		await this.#resetAmbientIfExpired(Date.now());
+		return this.#buildState();
+	}
+
+	async getPedagogy(): Promise<PedagogySnapshot> {
+		return getPedagogySnapshot(this.ctx.storage.sql, {
+			languageKey: this.#getMeta("learning_language"),
 		});
 	}
 
-	async fetch(request: Request): Promise<Response> {
-		if (request.method === "OPTIONS") {
-			return new Response(null, { status: 204, headers: CORS_HEADERS });
+	async upsertMessage(
+		msg: StoredMessage & { languageKey?: string },
+		apiKeyOverride?: string,
+	): Promise<{ ok: true; id: string; pedagogyVersion: number }> {
+		if (!msg?.id || !msg?.role || typeof msg.text !== "string") {
+			throw new Error("Invalid message payload.");
 		}
+		const ts = typeof msg.timestamp === "number" ? msg.timestamp : Date.now();
+		const activeLanguage = this.#getMeta("learning_language");
+		const resolvedLangKey = normalizeLanguageKey(msg.languageKey ?? activeLanguage);
 
-		const url = new URL(request.url);
-		const verifiedUserId = request.headers.get("x-openspeak-user-id")?.trim();
-		if (verifiedUserId) {
-			this.#sessionId = verifiedUserId;
-		}
+		this.ctx.storage.sql.exec(
+			`INSERT INTO openspeak_messages (id, role, text, timestamp, kind, phrases_json, full_translation, language_key)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(id) DO UPDATE SET
+			   text = excluded.text,
+			   kind = COALESCE(excluded.kind, openspeak_messages.kind),
+			   phrases_json = COALESCE(excluded.phrases_json, openspeak_messages.phrases_json),
+			   full_translation = COALESCE(excluded.full_translation, openspeak_messages.full_translation),
+			   language_key = COALESCE(excluded.language_key, openspeak_messages.language_key)`,
+			msg.id,
+			msg.role,
+			msg.text,
+			ts,
+			msg.kind ?? null,
+			msg.phrases ? JSON.stringify(msg.phrases) : null,
+			msg.fullTranslation ?? null,
+			resolvedLangKey,
+		);
 
-		const reqKey = request.headers.get("x-openai-api-key")?.trim();
-		if (reqKey) {
-			this.#requestApiKey = reqKey;
-		}
-
-		try {
-			// Health check
-			if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/health")) {
-				return jsonResponse({
-					ok: true,
-					runtime: "cloudflare-durable-object",
-					harness: "@earendil-works/pi-durable",
-					sessionId: this.#sessionId,
-					rootConversationId: this.#rootConv.id,
-					ambientConversationId: this.#ambientConv.id,
-					hasServerApiKey: Boolean(this.env.OPENAI_API_KEY),
-					models: {
-						realtime: this.env.OPENAI_REALTIME_MODEL || "gpt-realtime-2.1",
-						voice: this.env.OPENAI_REALTIME_VOICE || "marin",
-						subagent: this.env.OPENAI_SUBAGENT_MODEL || "gpt-6.2-sol",
-						transcription: this.env.OPENAI_TRANSCRIPTION_MODEL || "gpt-transcribe",
-						tts: this.env.OPENAI_TTS_MODEL || "gpt-realtime-2.1-mini",
-					},
-					ambientResetMinutes: this.#getResetAfterMinutes(),
-				});
-			}
-
-			// Full durable state hydration
-			if (request.method === "GET" && url.pathname === "/state") {
-				await this.#resetAmbientIfExpired(Date.now());
-				return jsonResponse(this.#buildState());
-			}
-
-			// Fast pedagogy-only snapshot (used for zero-polling pedagogyVersion refresh)
-			if (request.method === "GET" && url.pathname === "/state/pedagogy") {
-				const snapshot = getPedagogySnapshot(this.ctx.storage.sql, {
-					languageKey: this.#getMeta("learning_language"),
-				});
-				return jsonResponse(snapshot);
-			}
-
-			// Upsert a chat message durably in DO SQLite + root pi-durable log + stealth SRS + async proficiency assessor
-			if (request.method === "POST" && url.pathname === "/state/message") {
-				const msg = (await request.json()) as StoredMessage & { languageKey?: string };
-				if (!msg?.id || !msg?.role || typeof msg.text !== "string") {
-					return errorResponse("Invalid message payload", 400);
-				}
-				const ts = typeof msg.timestamp === "number" ? msg.timestamp : Date.now();
-				const activeLanguage = this.#getMeta("learning_language");
-				const resolvedLangKey = normalizeLanguageKey(msg.languageKey ?? activeLanguage);
-
-				this.ctx.storage.sql.exec(
-					`INSERT INTO openspeak_messages (id, role, text, timestamp, kind, phrases_json, full_translation, language_key)
-					 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-					 ON CONFLICT(id) DO UPDATE SET
-					   text = excluded.text,
-					   kind = COALESCE(excluded.kind, openspeak_messages.kind),
-					   phrases_json = COALESCE(excluded.phrases_json, openspeak_messages.phrases_json),
-					   full_translation = COALESCE(excluded.full_translation, openspeak_messages.full_translation),
-					   language_key = COALESCE(excluded.language_key, openspeak_messages.language_key)`,
-					msg.id,
-					msg.role,
-					msg.text,
-					ts,
-					msg.kind ?? null,
-					msg.phrases ? JSON.stringify(msg.phrases) : null,
-					msg.fullTranslation ?? null,
-					resolvedLangKey,
-				);
-
-				if (msg.role === "user" || msg.role === "assistant") {
-					await appendShadowTurnToRootConv(
-						this.ctx.storage.sql,
-						this.#rootConv,
-						this.env.OPENAI_SUBAGENT_MODEL || "gpt-6.2-sol",
-						{
-							id: msg.id,
-							role: msg.role,
-							text: msg.text,
-							timestamp: ts,
-							languageKey: resolvedLangKey,
-						},
-					);
-				}
-
-				if (msg.role === "user" && msg.text.trim().length > 0 && resolvedLangKey) {
-					// Fast 0-LLM stealth FSRS-5 production check
-					detectAndRecordProductionMatches(this.ctx.storage.sql, resolvedLangKey, msg.text, ts);
-
-					// Non-blocking background pi-durable proficiency assessment when threshold reached
-					await recordUserTurnAndMaybeAssess({
-						sql: this.ctx.storage.sql,
-						harness: this.#harness,
-						assessorConv: this.#assessorConv,
-						languageKey: resolvedLangKey,
-						displayName: activeLanguage || defaultLanguageDisplayName(resolvedLangKey),
-						assessEveryNTurns: this.#getAssessEveryNTurns(),
-						hasApiKey: Boolean(this.#resolveApiKey(request)),
-						armAlarm: (wake) => this.#armAlarm(wake),
-						now: ts,
-					});
-				}
-
-				return jsonResponse({
-					ok: true,
+		if (msg.role === "user" || msg.role === "assistant") {
+			await appendShadowTurnToRootConv(
+				this.ctx.storage.sql,
+				this.#rootConv,
+				this.env.OPENAI_SUBAGENT_MODEL || "gpt-6.2-sol",
+				{
 					id: msg.id,
-					pedagogyVersion: getPedagogyVersion(this.ctx.storage.sql),
-				});
+					role: msg.role,
+					text: msg.text,
+					timestamp: ts,
+					languageKey: resolvedLangKey,
+				},
+			);
+		}
+
+		if (msg.role === "user" && msg.text.trim().length > 0 && resolvedLangKey) {
+			// Fast 0-LLM stealth FSRS-5 production check
+			detectAndRecordProductionMatches(this.ctx.storage.sql, resolvedLangKey, msg.text, ts);
+
+			// Non-blocking background pi-durable proficiency assessment when threshold reached
+			await recordUserTurnAndMaybeAssess({
+				sql: this.ctx.storage.sql,
+				harness: this.#harness,
+				assessorConv: this.#assessorConv,
+				languageKey: resolvedLangKey,
+				displayName: activeLanguage || defaultLanguageDisplayName(resolvedLangKey),
+				assessEveryNTurns: this.#getAssessEveryNTurns(),
+				hasApiKey: Boolean(this.#resolveApiKey(apiKeyOverride)),
+				armAlarm: (wake) => this.#armAlarm(wake),
+				now: ts,
+			});
+		}
+
+		return {
+			ok: true,
+			id: msg.id,
+			pedagogyVersion: getPedagogyVersion(this.ctx.storage.sql),
+		};
+	}
+
+	async updateMeta(
+		body: {
+			learningLanguage?: string | null;
+			activeVoice?: string | null;
+			activeSceneJson?: string | null;
+			memory?: ConversationMemory;
+		},
+		userId?: string,
+	): Promise<{ ok: true; state: OpenSpeakState; pedagogyVersion: number }> {
+		this.#setUserContext(userId);
+		if (body.learningLanguage !== undefined) {
+			if (body.learningLanguage === null) {
+				this.#deleteMeta("learning_language");
+			} else {
+				this.#setMeta("learning_language", body.learningLanguage);
 			}
-
-			// Update language / voice / scene / memory metadata
-			if (request.method === "POST" && url.pathname === "/state/meta") {
-				const body = (await request.json()) as {
-					learningLanguage?: string | null;
-					activeVoice?: string;
-					activeScene?: Record<string, unknown> | null;
-					memory?: ConversationMemory;
-				};
-
-				if (body.learningLanguage !== undefined) {
-					if (body.learningLanguage === null) {
-						this.#deleteMeta("learning_language");
-					} else {
-						this.#setMeta("learning_language", body.learningLanguage);
-					}
-					await this.#ambientConv.configure(
-						{ instructions: buildAmbientSystemInstructions(body.learningLanguage) },
-						BACKGROUND_CONTEXT,
-					);
-				}
-				if (body.activeVoice !== undefined) {
-					this.#setMeta("active_voice", body.activeVoice);
-				}
-				if (body.activeScene !== undefined) {
-					if (body.activeScene === null) {
-						this.#deleteMeta("active_scene");
-					} else {
-						this.#setMeta("active_scene", JSON.stringify(body.activeScene));
-					}
-				}
-				if (body.memory !== undefined) {
-					this.#setMeta("memory", JSON.stringify(body.memory));
-				}
-
-				return jsonResponse({
-					ok: true,
-					state: this.#buildState(),
-					pedagogyVersion: getPedagogyVersion(this.ctx.storage.sql),
-				});
+			await this.#ambientConv.configure(
+				{ instructions: buildAmbientSystemInstructions(body.learningLanguage) },
+				BACKGROUND_CONTEXT,
+			);
+		}
+		if (body.activeVoice !== undefined) {
+			if (body.activeVoice === null) {
+				this.#deleteMeta("active_voice");
+			} else {
+				this.#setMeta("active_voice", body.activeVoice);
 			}
-
-			// Clear conversation state (preserves durable proficiency/profile/SRS unless resetPedagogy: true)
-			if (request.method === "POST" && url.pathname === "/state/clear") {
-				const body = (await request.json().catch(() => ({}))) as { resetPedagogy?: boolean };
-				this.ctx.storage.sql.exec("DELETE FROM openspeak_messages");
+		}
+		if (body.activeSceneJson !== undefined) {
+			if (body.activeSceneJson === null) {
 				this.#deleteMeta("active_scene");
-				this.#deleteMeta("memory");
-				await this.#rootConv.reset(undefined, BACKGROUND_CONTEXT);
-				if (body.resetPedagogy === true) {
-					resetAllPedagogy(this.ctx.storage.sql);
-					await this.#assessorConv.reset(undefined, BACKGROUND_CONTEXT);
-				}
-				return jsonResponse({ ok: true, state: this.#buildState() });
+			} else {
+				this.#setMeta("active_scene", body.activeSceneJson);
 			}
+		}
+		if (body.memory !== undefined) {
+			this.#setMeta("memory", JSON.stringify(body.memory));
+		}
 
-			// Update Learner Profile, Interests, Conversational Islands, or self-reported CEFR seed
-			if (request.method === "POST" && url.pathname === "/profile") {
-				const patch = (await request.json().catch(() => ({}))) as LearnerProfilePatch;
-				const profile = patchLearnerProfile(this.ctx.storage.sql, patch);
-				return jsonResponse({
-					ok: true,
-					profile,
-					proficiencyByLanguage: listProficiencies(this.ctx.storage.sql),
-					pedagogyVersion: getPedagogyVersion(this.ctx.storage.sql),
-				});
-			}
+		return {
+			ok: true,
+			state: this.#buildState(),
+			pedagogyVersion: getPedagogyVersion(this.ctx.storage.sql),
+		};
+	}
 
-			// Manual proficiency assessment trigger
-			if (request.method === "POST" && url.pathname === "/proficiency/assess") {
-				const body = (await request.json().catch(() => ({}))) as {
-					languageKey?: string;
-					language?: string;
-					wait?: boolean;
-				};
-				const activeLanguage = body.language ?? this.#getMeta("learning_language");
-				const result = await runAssessmentNow({
-					sql: this.ctx.storage.sql,
-					harness: this.#harness,
-					assessorConv: this.#assessorConv,
-					languageKey: body.languageKey ?? activeLanguage,
-					displayName: activeLanguage ?? undefined,
-					hasApiKey: Boolean(this.#resolveApiKey(request)),
-					armAlarm: (wake) => this.#armAlarm(wake),
-					waitForCompletion: Boolean(body.wait),
-				});
-				return jsonResponse({ ok: true, ...result });
-			}
+	async clearState(
+		options?: { resetPedagogy?: boolean },
+		userId?: string,
+	): Promise<{ ok: true; state: OpenSpeakState }> {
+		this.#setUserContext(userId);
+		this.ctx.storage.sql.exec("DELETE FROM openspeak_messages");
+		this.#deleteMeta("active_scene");
+		this.#deleteMeta("memory");
+		await this.#rootConv.reset(undefined, BACKGROUND_CONTEXT);
+		if (options?.resetPedagogy === true) {
+			resetAllPedagogy(this.ctx.storage.sql);
+			await this.#assessorConv.reset(undefined, BACKGROUND_CONTEXT);
+		}
+		return { ok: true, state: this.#buildState() };
+	}
 
-			// Stealth SRS lexical item capture (from press-and-hold, scene item, ambient Q&A, briefing)
-			if (request.method === "POST" && url.pathname === "/srs/capture") {
-				const body = (await request.json().catch(() => ({}))) as {
-					languageKey?: string;
-					phrase?: string;
-					translation?: string;
-					literal?: string;
-					contextSentence?: string;
-					category?: string;
-					source?: LexicalSource;
-				};
-				const langKey = normalizeLanguageKey(
-					body.languageKey ?? this.#getMeta("learning_language"),
-				);
-				if (!langKey || !body.phrase?.trim() || !body.translation?.trim()) {
-					return errorResponse("languageKey, phrase, and translation are required.", 400);
-				}
-				const result = captureLexicalItem(this.ctx.storage.sql, {
-					languageKey: langKey,
-					phrase: body.phrase.trim(),
-					translation: body.translation.trim(),
-					literal: body.literal,
-					contextSentence: body.contextSentence,
-					category: body.category,
-					source: body.source ?? "phrase_hold",
-				});
-				return jsonResponse({
-					ok: true,
-					item: result.item,
-					isLapse: result.isLapse,
-					pedagogyVersion: result.pedagogyVersion,
-				});
-			}
+	async patchProfile(patch: LearnerProfilePatch): Promise<{
+		ok: true;
+		profile: LearnerProfile;
+		proficiencyByLanguage: Record<string, LanguageProficiency>;
+		pedagogyVersion: number;
+	}> {
+		const profile = patchLearnerProfile(this.ctx.storage.sql, patch);
+		return {
+			ok: true,
+			profile,
+			proficiencyByLanguage: listProficiencies(this.ctx.storage.sql),
+			pedagogyVersion: getPedagogyVersion(this.ctx.storage.sql),
+		};
+	}
 
-			// Fetch due stealth SRS lexical items for a language
-			if (request.method === "GET" && url.pathname === "/srs/due") {
-				const langKey = normalizeLanguageKey(
-					url.searchParams.get("languageKey") ?? this.#getMeta("learning_language"),
-				);
-				if (!langKey) {
-					return jsonResponse({ items: [] });
-				}
-				const rawLimit = Number.parseInt(url.searchParams.get("limit") || "3", 10);
-				const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(20, rawLimit) : 3;
-				const items = getDueLexicalItems(this.ctx.storage.sql, langKey, Date.now(), limit);
-				if (url.searchParams.get("markInjected") === "true" && items.length > 0) {
-					markLexicalItemsInjected(
-						this.ctx.storage.sql,
-						items.map((item) => item.id),
-						Date.now(),
-					);
-				}
-				return jsonResponse({ items });
-			}
+	async assessProficiency(
+		body: { languageKey?: string; language?: string; wait?: boolean },
+		apiKeyOverride?: string,
+	): Promise<{
+		ok: true;
+		queued: boolean;
+		proficiency?: LanguageProficiency | null;
+		pedagogyVersion: number;
+	}> {
+		const activeLanguage = body.language ?? this.#getMeta("learning_language");
+		const result = await runAssessmentNow({
+			sql: this.ctx.storage.sql,
+			harness: this.#harness,
+			assessorConv: this.#assessorConv,
+			languageKey: body.languageKey ?? activeLanguage,
+			displayName: activeLanguage ?? undefined,
+			hasApiKey: Boolean(this.#resolveApiKey(apiKeyOverride)),
+			armAlarm: (wake) => this.#armAlarm(wake),
+			waitForCompletion: Boolean(body.wait),
+		});
+		return { ok: true, ...result };
+	}
 
-			// Generate an interest-driven i+1 Narrow Listening briefing + TTS MP3 audio
-			if (request.method === "POST" && url.pathname === "/briefings/generate") {
-				const apiKey = this.#resolveApiKey(request);
-				if (!apiKey) {
-					return errorResponse(
-						"OPENAI_API_KEY is not configured on the Cloudflare Worker.",
-						401,
-					);
-				}
-				const body = (await request.json().catch(() => ({}))) as {
-					language?: string;
-					languageKey?: string;
-					topic?: string;
-					seriesTag?: string;
-					islandId?: string;
-				};
-				const activeLanguage = this.#getMeta("learning_language");
-				const langKey = normalizeLanguageKey(
-					body.languageKey ?? body.language ?? activeLanguage,
-				);
-				if (!langKey) {
-					return errorResponse("Set a learning language before generating a briefing.", 400);
-				}
-				const language =
-					body.language?.trim() || activeLanguage || defaultLanguageDisplayName(langKey);
-				const profile = getLearnerProfile(this.ctx.storage.sql);
-				const proficiency = getProficiency(this.ctx.storage.sql, langKey);
-				const dueItems = getDueLexicalItems(this.ctx.storage.sql, langKey, Date.now(), 4);
+	async captureLexicalItem(body: {
+		languageKey?: string;
+		phrase?: string;
+		translation?: string;
+		literal?: string;
+		contextSentence?: string;
+		category?: string;
+		source?: LexicalSource;
+	}): Promise<{ ok: true; item: LexicalItem; isLapse: boolean; pedagogyVersion: number }> {
+		const langKey = normalizeLanguageKey(body.languageKey ?? this.#getMeta("learning_language"));
+		if (!langKey || !body.phrase?.trim() || !body.translation?.trim()) {
+			throw new Error("languageKey, phrase, and translation are required.");
+		}
+		const result = captureLexicalItem(this.ctx.storage.sql, {
+			languageKey: langKey,
+			phrase: body.phrase.trim(),
+			translation: body.translation.trim(),
+			literal: body.literal,
+			contextSentence: body.contextSentence,
+			category: body.category,
+			source: body.source ?? "phrase_hold",
+		});
+		return {
+			ok: true,
+			item: result.item,
+			isLapse: result.isLapse,
+			pedagogyVersion: result.pedagogyVersion,
+		};
+	}
 
-				const briefing = await generateListeningBriefing({
-					sql: this.ctx.storage.sql,
-					apiKey,
-					baseUrl: this.#getBaseUrl(),
-					subagentModel: this.env.OPENAI_SUBAGENT_MODEL || "gpt-6.2-sol",
-					ttsModel: this.env.OPENAI_TTS_MODEL || "gpt-realtime-2.1-mini",
-					language,
-					languageKey: langKey,
-					profile,
-					proficiency,
-					dueItems,
-					topic: body.topic,
-					seriesTag: body.seriesTag,
-					islandId: body.islandId,
-				});
-				const pedagogyVersion = bumpPedagogyVersion(this.ctx.storage.sql);
-				return jsonResponse({ ok: true, briefing, pedagogyVersion });
-			}
+	async getDueLexicalItems(params: {
+		languageKey?: string | null;
+		limit?: number;
+		markInjected?: boolean;
+	}): Promise<{ items: LexicalItem[] }> {
+		const langKey = normalizeLanguageKey(
+			params.languageKey ?? this.#getMeta("learning_language"),
+		);
+		if (!langKey) {
+			return { items: [] };
+		}
+		const rawLimit = typeof params.limit === "number" ? params.limit : 3;
+		const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(20, rawLimit) : 3;
+		const items = getDueLexicalItems(this.ctx.storage.sql, langKey, Date.now(), limit);
+		if (params.markInjected && items.length > 0) {
+			markLexicalItemsInjected(
+				this.ctx.storage.sql,
+				items.map((item) => item.id),
+				Date.now(),
+			);
+		}
+		return { items };
+	}
 
-			// List generated listening briefings
-			if (request.method === "GET" && url.pathname === "/briefings") {
-				const langKey = normalizeLanguageKey(url.searchParams.get("languageKey"));
-				const rawLimit = Number.parseInt(url.searchParams.get("limit") || "20", 10);
-				const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(50, rawLimit) : 20;
-				const briefings = listBriefings(this.ctx.storage.sql, langKey, limit);
-				return jsonResponse({ briefings });
-			}
+	async generateBriefing(
+		body: {
+			language?: string;
+			languageKey?: string;
+			topic?: string;
+			seriesTag?: string;
+			islandId?: string;
+		},
+		apiKeyOverride?: string,
+	): Promise<{ ok: true; briefing: ListeningBriefing; pedagogyVersion: number }> {
+		const apiKey = this.#resolveApiKey(apiKeyOverride);
+		if (!apiKey) {
+			throw new Error("OPENAI_API_KEY is not configured on the Cloudflare Worker.");
+		}
+		const activeLanguage = this.#getMeta("learning_language");
+		const langKey = normalizeLanguageKey(body.languageKey ?? body.language ?? activeLanguage);
+		if (!langKey) {
+			throw new Error("Set a learning language before generating a briefing.");
+		}
+		const language = body.language?.trim() || activeLanguage || defaultLanguageDisplayName(langKey);
+		const profile = getLearnerProfile(this.ctx.storage.sql);
+		const proficiency = getProficiency(this.ctx.storage.sql, langKey);
+		const dueItems = getDueLexicalItems(this.ctx.storage.sql, langKey, Date.now(), 4);
 
-			// Mark a listening briefing as listened
-			const listenedMatch = url.pathname.match(/^\/briefings\/([^/]+)\/listened$/);
-			if (request.method === "POST" && listenedMatch?.[1]) {
-				const briefingId = decodeURIComponent(listenedMatch[1]);
-				const result = markBriefingListened(this.ctx.storage.sql, briefingId, Date.now());
-				const pedagogyVersion = result.ok
-					? bumpPedagogyVersion(this.ctx.storage.sql)
-					: getPedagogyVersion(this.ctx.storage.sql);
-				return jsonResponse({
-					ok: result.ok,
-					listenedAt: result.listenedAt,
-					pedagogyVersion,
-				});
-			}
+		const briefing = await generateListeningBriefing({
+			sql: this.ctx.storage.sql,
+			apiKey,
+			baseUrl: this.#getBaseUrl(),
+			subagentModel: this.env.OPENAI_SUBAGENT_MODEL || "gpt-6.2-sol",
+			ttsModel: this.env.OPENAI_TTS_MODEL || "gpt-realtime-2.1-mini",
+			language,
+			languageKey: langKey,
+			profile,
+			proficiency,
+			dueItems,
+			topic: body.topic,
+			seriesTag: body.seriesTag,
+			islandId: body.islandId,
+		});
+		const pedagogyVersion = bumpPedagogyVersion(this.ctx.storage.sql);
+		return { ok: true, briefing, pedagogyVersion };
+	}
 
-			// Serve authenticated MP3 audio for a listening briefing (with HTTP Range support)
-			const audioMatch = url.pathname.match(/^\/briefings\/([^/]+)\/audio$/);
-			if (request.method === "GET" && audioMatch?.[1]) {
-				const briefingId = decodeURIComponent(audioMatch[1]);
-				return buildBriefingAudioResponse(
-					this.ctx.storage.sql,
-					briefingId,
-					request.headers.get("range"),
-					CORS_HEADERS,
-				);
-			}
+	async listBriefings(params?: {
+		languageKey?: string | null;
+		limit?: number;
+	}): Promise<{ briefings: ListeningBriefing[] }> {
+		const langKey = normalizeLanguageKey(params?.languageKey);
+		const rawLimit = typeof params?.limit === "number" ? params.limit : 20;
+		const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(50, rawLimit) : 20;
+		const briefings = listBriefings(this.ctx.storage.sql, langKey, limit);
+		return { briefings };
+	}
 
-			// Mint OpenAI Realtime GA ephemeral secret
-			if (request.method === "POST" && url.pathname === "/session") {
-				const apiKey = this.#resolveApiKey(request);
-				if (!apiKey) {
-					return errorResponse(
-						"OPENAI_API_KEY is not configured on the Cloudflare Worker.",
-						401,
-					);
-				}
-				const body = (await request.json().catch(() => ({}))) as {
-					model?: string;
-					voice?: string;
-					instructions?: string;
-				};
-				const response = await fetch(`${this.#getBaseUrl()}/realtime/client_secrets`, {
-					method: "POST",
-					headers: {
-						Authorization: `Bearer ${apiKey}`,
-						"Content-Type": "application/json",
-					},
-					body: JSON.stringify({
-						session: {
-							type: "realtime",
-							model: body.model || this.env.OPENAI_REALTIME_MODEL || "gpt-realtime-2.1",
-							instructions: body.instructions,
-							audio: {
-								output: {
-									voice: body.voice || this.env.OPENAI_REALTIME_VOICE || "marin",
-								},
-							},
-						},
-					}),
-				});
-				const text = await response.text();
-				return new Response(text, {
-					status: response.status,
-					headers: { "Content-Type": "application/json", ...CORS_HEADERS },
-				});
-			}
+	async markBriefingListened(
+		briefingId: string,
+	): Promise<{ ok: boolean; listenedAt: number | null; pedagogyVersion: number }> {
+		const result = markBriefingListened(this.ctx.storage.sql, briefingId, Date.now());
+		const pedagogyVersion = result.ok
+			? bumpPedagogyVersion(this.ctx.storage.sql)
+			: getPedagogyVersion(this.ctx.storage.sql);
+		return {
+			ok: result.ok,
+			listenedAt: result.listenedAt,
+			pedagogyVersion,
+		};
+	}
 
-			// Scene Designer subagent
-			if (request.method === "POST" && url.pathname === "/design-scene") {
-				const body = (await request.json()) as {
-					model?: string;
-					systemPrompt?: string;
-					userPrompt?: string;
-					schema?: Record<string, unknown>;
-				};
-				return await this.#proxyStructuredChat(request, body);
-			}
+	async getBriefingAudio(
+		briefingId: string,
+	): Promise<{ audioBytes: Uint8Array; mimeType: string } | null> {
+		return readBriefingAudio(this.ctx.storage.sql, briefingId);
+	}
 
-			// Bidirectional Phrase Mapper subagent (auto-persists onto message row if messageId given)
-			if (request.method === "POST" && url.pathname === "/map-phrases") {
-				const body = (await request.json()) as {
-					model?: string;
-					systemPrompt?: string;
-					userPrompt?: string;
-					schema?: Record<string, unknown>;
-					messageId?: string;
-				};
-				return await this.#proxyStructuredChat(request, body, { persistPhrases: true });
-			}
-
-			// Durable Context Compression
-			if (request.method === "POST" && url.pathname === "/compress-context") {
-				const body = (await request.json()) as {
-					model?: string;
-					systemPrompt?: string;
-					userPrompt?: string;
-					schema?: Record<string, unknown>;
-				};
-				return await this.#proxyStructuredChat(request, body);
-			}
-
-			// Append an overheard ambient utterance to the durable pi-durable ambient subagent
-			if (request.method === "POST" && url.pathname === "/ambient/utterance") {
-				const body = (await request.json()) as {
-					id?: string;
-					text?: string;
-					timestamp?: number;
-				};
-				const cleaned = body.text?.trim();
-				if (!cleaned) {
-					return errorResponse("Missing utterance text", 400);
-				}
-
-				const nowMs = typeof body.timestamp === "number" ? body.timestamp : Date.now();
-				const autoResetTriggered = await this.#resetAmbientIfExpired(nowMs);
-
-				const id = body.id || `amb_${nowMs}_${Math.random().toString(36).slice(2, 7)}`;
-				this.ctx.storage.sql.exec(
-					"INSERT OR REPLACE INTO openspeak_ambient (id, text, timestamp) VALUES (?, ?, ?)",
-					id,
-					cleaned,
-					nowMs,
-				);
-				if (!this.#getMeta("ambient_started_at")) {
-					this.#setMeta("ambient_started_at", String(nowMs));
-				}
-				this.#setMeta("ambient_last_heard_at", String(nowMs));
-
-				// Passively feed the durable pi-durable ambient subagent context (zero LLM cost until asked!)
-				const clockLabel = new Date(nowMs).toISOString().slice(11, 19);
-				await this.#ambientConv.submit(
-					{
-						type: "write",
-						entry: {
-							kind: "openspeak.ambient_line",
-							model: [
-								{
-									role: "user",
-									content: `[Ambient ${clockLabel}] ${cleaned}`,
-									timestamp: nowMs,
-								},
-							],
-							data: { id, text: cleaned, timestamp: nowMs },
+	async createRealtimeSession(
+		body: { model?: string; voice?: string; instructions?: string },
+		apiKeyOverride?: string,
+	): Promise<{ status: number; payloadJson: string }> {
+		const apiKey = this.#resolveApiKey(apiKeyOverride);
+		if (!apiKey) {
+			throw new Error("OPENAI_API_KEY is not configured on the Cloudflare Worker.");
+		}
+		const response = await fetch(`${this.#getBaseUrl()}/realtime/client_secrets`, {
+			method: "POST",
+			headers: {
+				Authorization: `Bearer ${apiKey}`,
+				"Content-Type": "application/json",
+			},
+			body: JSON.stringify({
+				session: {
+					type: "realtime",
+					model: body.model || this.env.OPENAI_REALTIME_MODEL || "gpt-realtime-2.1",
+					instructions: body.instructions,
+					audio: {
+						output: {
+							voice: body.voice || this.env.OPENAI_REALTIME_VOICE || "marin",
 						},
 					},
+				},
+			}),
+		});
+		const text = await response.text();
+		return { status: response.status, payloadJson: text };
+	}
+
+	async runStructuredChat(
+		body: {
+			model?: string;
+			systemPrompt?: string;
+			userPrompt?: string;
+			schemaJson?: string;
+			messageId?: string;
+		},
+		options: { wrapAnswer?: boolean; persistPhrases?: boolean } = {},
+		apiKeyOverride?: string,
+	): Promise<string> {
+		return this.#runStructuredChatInternal(body, options, apiKeyOverride);
+	}
+
+	async appendAmbientUtterance(body: {
+		id?: string;
+		text?: string;
+		timestamp?: number;
+	}): Promise<{
+		ok: true;
+		id: string;
+		autoResetTriggered: boolean;
+		ambient: AmbientContextState;
+	}> {
+		const cleaned = body.text?.trim();
+		if (!cleaned) {
+			throw new Error("Missing utterance text.");
+		}
+
+		const nowMs = typeof body.timestamp === "number" ? body.timestamp : Date.now();
+		const autoResetTriggered = await this.#resetAmbientIfExpired(nowMs);
+
+		const id = body.id || `amb_${nowMs}_${Math.random().toString(36).slice(2, 7)}`;
+		this.ctx.storage.sql.exec(
+			"INSERT OR REPLACE INTO openspeak_ambient (id, text, timestamp) VALUES (?, ?, ?)",
+			id,
+			cleaned,
+			nowMs,
+		);
+		if (!this.#getMeta("ambient_started_at")) {
+			this.#setMeta("ambient_started_at", String(nowMs));
+		}
+		this.#setMeta("ambient_last_heard_at", String(nowMs));
+
+		// Passively feed the durable pi-durable ambient subagent context (zero LLM cost until asked!)
+		const clockLabel = new Date(nowMs).toISOString().slice(11, 19);
+		await this.#ambientConv.submit(
+			{
+				type: "write",
+				entry: {
+					kind: "openspeak.ambient_line",
+					model: [
+						{
+							role: "user",
+							content: `[Ambient ${clockLabel}] ${cleaned}`,
+							timestamp: nowMs,
+						},
+					],
+					data: { id, text: cleaned, timestamp: nowMs },
+				},
+			},
+			BACKGROUND_CONTEXT,
+		);
+
+		// Arm the 1-hour inactivity DO alarm
+		await this.#armAlarm(this.#harness.wake());
+
+		return {
+			ok: true,
+			id,
+			autoResetTriggered,
+			ambient: this.#getAmbientState(),
+		};
+	}
+
+	async resetAmbient(): Promise<{ ok: true; ambient: AmbientContextState }> {
+		await this.#resetAmbientContext("manual");
+		return { ok: true, ambient: this.#getAmbientState() };
+	}
+
+	async askAmbient(
+		body: {
+			question?: string;
+			targetLanguage?: string | null;
+			model?: string;
+			systemPrompt?: string;
+			userPrompt?: string;
+		},
+		apiKeyOverride?: string,
+	): Promise<{
+		answer: string;
+		source?: string;
+		utteranceCount?: number;
+		ambient?: AmbientContextState;
+	}> {
+		// Direct question -> run through the durable pi-durable ambient conversation!
+		if (body.question && !body.systemPrompt) {
+			const expired = await this.#resetAmbientIfExpired(Date.now());
+			const ambientState = this.#getAmbientState();
+			if (expired || ambientState.utterances.length === 0) {
+				return {
+					answer:
+						"I haven't heard any ambient conversation in the last hour yet. Turn on Listen mode for a moment so I can hear what's playing.",
+					source: "pi-durable",
+					utteranceCount: 0,
+					ambient: ambientState,
+				};
+			}
+
+			const apiKey = this.#resolveApiKey(apiKeyOverride);
+			if (!apiKey) {
+				throw new Error("OPENAI_API_KEY is not configured on the Cloudflare Worker.");
+			}
+			this.#requestApiKey = apiKey;
+
+			const modelId = body.model || this.env.OPENAI_SUBAGENT_MODEL || "gpt-6.2-sol";
+			const targetLanguage =
+				body.targetLanguage !== undefined
+					? body.targetLanguage
+					: this.#getMeta("learning_language");
+
+			await this.#ambientConv.configure(
+				{
+					model: { provider: "openai", modelId },
+					instructions: buildAmbientSystemInstructions(targetLanguage),
+				},
+				BACKGROUND_CONTEXT,
+			);
+
+			await this.#armAlarm({ ...this.#harness.wake(), active: true });
+			const submission = await this.#ambientConv.submit(
+				{
+					type: "input",
+					content: `User question about the ambient conversation: ${body.question}`,
+				},
+				BACKGROUND_CONTEXT,
+			);
+			const settled = await submission.wait(BACKGROUND_CONTEXT);
+
+			if (settled.status === "done" && settled.type === "input") {
+				const answerEntry = await this.#ambientConv.commit(
+					(tx) => tx.entry(AssistantEntry, settled.answer),
 					BACKGROUND_CONTEXT,
 				);
+				const assistantMsg = answerEntry?.model?.[0];
+				const text =
+					assistantMsg && assistantMsg.role === "assistant"
+						? extractAssistantText(assistantMsg.content)
+						: "";
 
-				// Arm the 1-hour inactivity DO alarm
-				await this.#armAlarm(this.#harness.wake());
-
-				return jsonResponse({
-					ok: true,
-					id,
-					autoResetTriggered,
-					ambient: this.#getAmbientState(),
-				});
-			}
-
-			// Manually reset the ambient subagent context
-			if (request.method === "POST" && url.pathname === "/ambient/reset") {
-				await this.#resetAmbientContext("manual");
-				return jsonResponse({ ok: true, ambient: this.#getAmbientState() });
-			}
-
-			// Ask the durable pi-durable ambient subagent a question about the overheard TV show / room
-			if (request.method === "POST" && url.pathname === "/ask-ambient") {
-				const body = (await request.json()) as {
-					question?: string;
-					targetLanguage?: string | null;
-					model?: string;
-					systemPrompt?: string;
-					userPrompt?: string;
+				return {
+					answer: text || "I heard the conversation, but couldn't form an answer.",
+					source: "pi-durable",
+					utteranceCount: ambientState.utterances.length,
+					ambient: ambientState,
 				};
-
-				// Direct question -> run through the durable pi-durable ambient conversation!
-				if (body.question && !body.systemPrompt) {
-					const expired = await this.#resetAmbientIfExpired(Date.now());
-					const ambientState = this.#getAmbientState();
-					if (expired || ambientState.utterances.length === 0) {
-						return jsonResponse({
-							answer:
-								"I haven't heard any ambient conversation in the last hour yet. Turn on Listen mode for a moment so I can hear what's playing.",
-							source: "pi-durable",
-							utteranceCount: 0,
-							ambient: ambientState,
-						});
-					}
-
-					const apiKey = this.#resolveApiKey(request);
-					if (!apiKey) {
-						return errorResponse(
-							"OPENAI_API_KEY is not configured on the Cloudflare Worker.",
-							401,
-						);
-					}
-					this.#requestApiKey = apiKey;
-
-					const modelId = body.model || this.env.OPENAI_SUBAGENT_MODEL || "gpt-6.2-sol";
-					const targetLanguage =
-						body.targetLanguage !== undefined
-							? body.targetLanguage
-							: this.#getMeta("learning_language");
-
-					await this.#ambientConv.configure(
-						{
-							model: { provider: "openai", modelId },
-							instructions: buildAmbientSystemInstructions(targetLanguage),
-						},
-						BACKGROUND_CONTEXT,
-					);
-
-					await this.#armAlarm({ ...this.#harness.wake(), active: true });
-					const submission = await this.#ambientConv.submit(
-						{
-							type: "input",
-							content: `User question about the ambient conversation: ${body.question}`,
-						},
-						BACKGROUND_CONTEXT,
-					);
-					const settled = await submission.wait(BACKGROUND_CONTEXT);
-
-					if (settled.status === "done" && settled.type === "input") {
-						const answerEntry = await this.#ambientConv.commit(
-							(tx) => tx.entry(AssistantEntry, settled.answer),
-							BACKGROUND_CONTEXT,
-						);
-						const assistantMsg = answerEntry?.model?.[0];
-						const text =
-							assistantMsg && assistantMsg.role === "assistant"
-								? extractAssistantText(assistantMsg.content)
-								: "";
-
-						return jsonResponse({
-							answer: text || "I heard the conversation, but couldn't form an answer.",
-							source: "pi-durable",
-							utteranceCount: ambientState.utterances.length,
-							ambient: ambientState,
-						});
-					}
-
-					return errorResponse(
-						`Ambient subagent did not produce an answer (${settled.status}).`,
-						502,
-					);
-				}
-
-				// Legacy prompt-forwarding mode (compatible with existing clients)
-				return await this.#proxyStructuredChat(request, body, { wrapAnswer: true });
 			}
 
-			// In-context spoken translation by forking the pi-durable shadow conversation at the user's turn
-			if (request.method === "POST" && url.pathname === "/translate-turn") {
-				const apiKey = this.#resolveApiKey(request);
-				if (!apiKey) {
-					return errorResponse(
-						"OPENAI_API_KEY is not configured on the Cloudflare Worker.",
-						401,
-					);
-				}
-				const body = (await request.json().catch(() => ({}))) as {
-					messageId?: string;
-					text?: string;
-					language?: string;
-					languageKey?: string;
-				};
-				const messageId = body.messageId?.trim();
-				if (!messageId) {
-					return errorResponse("messageId is required.", 400);
-				}
-				const targetLanguage =
-					body.language?.trim() ||
-					(body.languageKey ? defaultLanguageDisplayName(body.languageKey) : "") ||
-					this.#getMeta("learning_language");
-				const result = await translateTurnViaFork({
-					sql: this.ctx.storage.sql,
-					harness: this.#harness,
-					rootConv: this.#rootConv,
-					translatorExtension: this.#translatorExt,
-					modelId: this.env.OPENAI_SUBAGENT_MODEL || "gpt-6.2-sol",
-					messageId,
-					textFallback: body.text,
-					targetLanguage,
-					armAlarm: (wake) => this.#armAlarm(wake),
-				});
-				return jsonResponse({ ok: true, messageId, ...result });
-			}
-
-			// Speak-aloud cached TTS for translations & phrases
-			if (request.method === "POST" && url.pathname === "/tts") {
-				const apiKey = this.#resolveApiKey(request);
-				if (!apiKey) {
-					return errorResponse(
-						"OPENAI_API_KEY is not configured on the Cloudflare Worker.",
-						401,
-					);
-				}
-				const body = (await request.json().catch(() => ({}))) as {
-					text?: string;
-					language?: string;
-					cefr?: CefrLevel;
-				};
-				const cleanText = body.text?.trim();
-				if (!cleanText) {
-					return errorResponse("text is required.", 400);
-				}
-				if (cleanText.length > 600) {
-					return errorResponse("text must be <= 600 characters.", 400);
-				}
-				const targetLanguage =
-					body.language?.trim() || this.#getMeta("learning_language") || "English";
-				const langKey = normalizeLanguageKey(targetLanguage);
-				const prof = langKey ? getProficiency(this.ctx.storage.sql, langKey) : null;
-				const result = await synthesizePhraseAudio({
-					sql: this.ctx.storage.sql,
-					apiKey,
-					baseUrl: this.#getBaseUrl(),
-					ttsModel: this.env.OPENAI_TTS_MODEL || "gpt-realtime-2.1-mini",
-					text: cleanText,
-					language: targetLanguage,
-					cefr: body.cefr ?? prof?.cefr ?? "A2",
-				});
-				return new Response(result.audioBytes.slice(), {
-					status: 200,
-					headers: {
-						"Content-Type": result.mimeType,
-						"Content-Length": String(result.audioBytes.byteLength),
-						"Cache-Control": "private, max-age=86400",
-						"X-OpenSpeak-TTS-Cache": result.cached ? "hit" : "miss",
-						"X-OpenSpeak-TTS-Model": result.model ?? "unknown",
-						...CORS_HEADERS,
-					},
-				});
-			}
-
-			// Non-realtime speech transcription proxy (gpt-transcribe)
-			if (request.method === "POST" && url.pathname === "/transcribe") {
-				const apiKey = this.#resolveApiKey(request);
-				if (!apiKey) {
-					return errorResponse(
-						"OPENAI_API_KEY is not configured on the Cloudflare Worker.",
-						401,
-					);
-				}
-				const contentType = request.headers.get("content-type") ?? "";
-				const rawBody = await request.arrayBuffer();
-				const response = await fetch(`${this.#getBaseUrl()}/audio/transcriptions`, {
-					method: "POST",
-					headers: {
-						Authorization: `Bearer ${apiKey}`,
-						"Content-Type": contentType,
-					},
-					body: rawBody,
-				});
-				const text = await response.text();
-				return new Response(text, {
-					status: response.status,
-					headers: { "Content-Type": "application/json", ...CORS_HEADERS },
-				});
-			}
-
-			return errorResponse("Not found.", 404);
-		} catch (error) {
-			const message = error instanceof Error ? error.message : "Unexpected Durable Object error";
-			return errorResponse(message, 500);
+			throw new Error(`Ambient subagent did not produce an answer (${settled.status}).`);
 		}
+
+		// Legacy prompt-forwarding mode
+		const wrappedJson = await this.#runStructuredChatInternal(
+			body,
+			{ wrapAnswer: true },
+			apiKeyOverride,
+		);
+		const wrapped = JSON.parse(wrappedJson) as { answer?: string };
+		return { answer: String(wrapped.answer ?? "") };
+	}
+
+	async translateTurn(
+		body: {
+			messageId?: string;
+			text?: string;
+			language?: string;
+			languageKey?: string;
+		},
+		apiKeyOverride?: string,
+	): Promise<{
+		ok: true;
+		messageId: string;
+		contextualTranslation: ContextualTranslation | null;
+		cached: boolean;
+	}> {
+		const apiKey = this.#resolveApiKey(apiKeyOverride);
+		if (!apiKey) {
+			throw new Error("OPENAI_API_KEY is not configured on the Cloudflare Worker.");
+		}
+		const messageId = body.messageId?.trim();
+		if (!messageId) {
+			throw new Error("messageId is required.");
+		}
+		const targetLanguage =
+			body.language?.trim() ||
+			(body.languageKey ? defaultLanguageDisplayName(body.languageKey) : "") ||
+			this.#getMeta("learning_language");
+		const result = await translateTurnViaFork({
+			sql: this.ctx.storage.sql,
+			harness: this.#harness,
+			rootConv: this.#rootConv,
+			translatorExtension: this.#translatorExt,
+			modelId: this.env.OPENAI_SUBAGENT_MODEL || "gpt-6.2-sol",
+			messageId,
+			textFallback: body.text,
+			targetLanguage,
+			armAlarm: (wake) => this.#armAlarm(wake),
+		});
+		return { ok: true, messageId, ...result };
+	}
+
+	async synthesizeSpeech(
+		body: { text?: string; language?: string; cefr?: CefrLevel },
+		apiKeyOverride?: string,
+	): Promise<{ audioBytes: Uint8Array; mimeType: string; cached: boolean; model?: string }> {
+		const apiKey = this.#resolveApiKey(apiKeyOverride);
+		if (!apiKey) {
+			throw new Error("OPENAI_API_KEY is not configured on the Cloudflare Worker.");
+		}
+		const cleanText = body.text?.trim();
+		if (!cleanText) {
+			throw new Error("text is required.");
+		}
+		if (cleanText.length > 600) {
+			throw new Error("text must be <= 600 characters.");
+		}
+		const targetLanguage = body.language?.trim() || this.#getMeta("learning_language") || "English";
+		const langKey = normalizeLanguageKey(targetLanguage);
+		const prof = langKey ? getProficiency(this.ctx.storage.sql, langKey) : null;
+		const result = await synthesizePhraseAudio({
+			sql: this.ctx.storage.sql,
+			apiKey,
+			baseUrl: this.#getBaseUrl(),
+			ttsModel: this.env.OPENAI_TTS_MODEL || "gpt-realtime-2.1-mini",
+			text: cleanText,
+			language: targetLanguage,
+			cefr: body.cefr ?? prof?.cefr ?? "A2",
+		});
+		return {
+			audioBytes: result.audioBytes.slice(),
+			mimeType: result.mimeType,
+			cached: result.cached,
+			model: result.model,
+		};
+	}
+
+	async transcribeAudioRaw(
+		rawBody: Uint8Array,
+		contentType: string,
+		apiKeyOverride?: string,
+	): Promise<{ status: number; bodyText: string }> {
+		const apiKey = this.#resolveApiKey(apiKeyOverride);
+		if (!apiKey) {
+			throw new Error("OPENAI_API_KEY is not configured on the Cloudflare Worker.");
+		}
+		const response = await fetch(`${this.#getBaseUrl()}/audio/transcriptions`, {
+			method: "POST",
+			headers: {
+				Authorization: `Bearer ${apiKey}`,
+				"Content-Type": contentType,
+			},
+			body: rawBody.slice(),
+		});
+		const bodyText = await response.text();
+		return { status: response.status, bodyText };
+	}
+
+	async transcribeAudio(
+		params: {
+			audioBytes: Uint8Array;
+			mimeType: string;
+			fileName: string;
+			model?: string;
+			language?: string;
+			prompt?: string;
+		},
+		apiKeyOverride?: string,
+	): Promise<{ text: string; rawJson: string }> {
+		const apiKey = this.#resolveApiKey(apiKeyOverride);
+		if (!apiKey) {
+			throw new Error("OPENAI_API_KEY is not configured on the Cloudflare Worker.");
+		}
+		const form = new FormData();
+		const blob = new Blob([params.audioBytes.slice()], { type: params.mimeType || "audio/webm" });
+		form.append("file", blob, params.fileName || "audio.webm");
+		form.append("model", params.model || this.env.OPENAI_TRANSCRIPTION_MODEL || "gpt-transcribe");
+		if (params.language) {
+			form.append("language", params.language);
+		}
+		if (params.prompt) {
+			form.append("prompt", params.prompt);
+		}
+		const response = await fetch(`${this.#getBaseUrl()}/audio/transcriptions`, {
+			method: "POST",
+			headers: {
+				Authorization: `Bearer ${apiKey}`,
+			},
+			body: form,
+		});
+		const rawJson = await response.text();
+		if (!response.ok) {
+			throw new Error(rawJson || `Transcription failed (${response.status})`);
+		}
+		const parsed = JSON.parse(rawJson) as { text?: string };
+		return { text: parsed.text ?? "", rawJson };
+	}
+}
+
+// ---- Cap'n Web Object-Capability RPC between Frontend and Per-User SQLite DO ----
+
+class UserSessionRpc extends RpcTarget {
+	#userStub: DurableObjectStub<OpenSpeakDO>;
+	#authStub: DurableObjectStub<AuthDO>;
+	#claims: AuthJwtClaims;
+	#effectiveRole: "admin" | "member";
+	#apiKey?: string;
+
+	constructor(
+		userStub: DurableObjectStub<OpenSpeakDO>,
+		authStub: DurableObjectStub<AuthDO>,
+		claims: AuthJwtClaims,
+		effectiveRole: "admin" | "member",
+		apiKey?: string,
+	) {
+		super();
+		this.#userStub = userStub;
+		this.#authStub = authStub;
+		this.#claims = claims;
+		this.#effectiveRole = effectiveRole;
+		this.#apiKey = apiKey?.trim() || undefined;
+	}
+
+	getCurrentUser(): { id: string; email: string; role: "admin" | "member" } {
+		return {
+			id: this.#claims.sub,
+			email: this.#claims.email,
+			role: this.#effectiveRole,
+		};
+	}
+
+	getState(): Promise<OpenSpeakState> {
+		return this.#userStub.getState(this.#claims.sub);
+	}
+
+	getPedagogy(): Promise<PedagogySnapshot> {
+		return this.#userStub.getPedagogy();
+	}
+
+	upsertMessage(
+		msg: StoredMessage & { languageKey?: string },
+	): Promise<{ ok: true; id: string; pedagogyVersion: number }> {
+		return this.#userStub.upsertMessage(msg, this.#apiKey);
+	}
+
+	updateMeta(patch: {
+		learningLanguage?: string | null;
+		activeVoice?: string | null;
+		activeScene?: Record<string, unknown> | null;
+		memory?: ConversationMemory;
+	}): Promise<{ ok: true; state: OpenSpeakState; pedagogyVersion: number }> {
+		const activeSceneJson =
+			patch.activeScene === undefined
+				? undefined
+				: patch.activeScene === null
+					? null
+					: JSON.stringify(patch.activeScene);
+		return this.#userStub.updateMeta(
+			{
+				learningLanguage: patch.learningLanguage,
+				activeVoice: patch.activeVoice,
+				activeSceneJson,
+				memory: patch.memory,
+			},
+			this.#claims.sub,
+		);
+	}
+
+	clearState(options?: {
+		resetPedagogy?: boolean;
+	}): Promise<{ ok: true; state: OpenSpeakState }> {
+		return this.#userStub.clearState(options, this.#claims.sub);
+	}
+
+	patchProfile(patch: LearnerProfilePatch) {
+		return this.#userStub.patchProfile(patch);
+	}
+
+	assessProficiency(params: { languageKey?: string; language?: string; wait?: boolean } = {}) {
+		return this.#userStub.assessProficiency(params, this.#apiKey);
+	}
+
+	captureLexicalItem(params: {
+		languageKey?: string;
+		phrase: string;
+		translation: string;
+		literal?: string;
+		contextSentence?: string;
+		category?: string;
+		source?: LexicalSource;
+	}) {
+		return this.#userStub.captureLexicalItem(params);
+	}
+
+	getDueLexicalItems(params: {
+		languageKey?: string | null;
+		limit?: number;
+		markInjected?: boolean;
+	} = {}) {
+		return this.#userStub.getDueLexicalItems(params);
+	}
+
+	generateBriefing(
+		params: {
+			language?: string;
+			languageKey?: string;
+			topic?: string;
+			seriesTag?: string;
+			islandId?: string;
+		} = {},
+	) {
+		return this.#userStub.generateBriefing(params, this.#apiKey);
+	}
+
+	listBriefings(params: { languageKey?: string | null; limit?: number } = {}) {
+		return this.#userStub.listBriefings(params);
+	}
+
+	markBriefingListened(briefingId: string) {
+		return this.#userStub.markBriefingListened(briefingId);
+	}
+
+	getBriefingAudio(
+		briefingId: string,
+	): Promise<{ audioBytes: Uint8Array; mimeType: string } | null> {
+		return this.#userStub.getBriefingAudio(briefingId);
+	}
+
+	async createRealtimeSession(params: {
+		model?: string;
+		voice?: string;
+		instructions?: string;
+	}): Promise<{ value?: string; client_secret?: { value?: string }; error?: { message?: string } }> {
+		const res = await this.#userStub.createRealtimeSession(params, this.#apiKey);
+		let parsed: { value?: string; client_secret?: { value?: string }; error?: { message?: string } };
+		try {
+			parsed = JSON.parse(res.payloadJson) as typeof parsed;
+		} catch {
+			parsed = { error: { message: res.payloadJson || `Session creation failed (${res.status})` } };
+		}
+		if (res.status < 200 || res.status >= 300) {
+			throw new Error(parsed.error?.message || `Session creation failed (${res.status})`);
+		}
+		return parsed;
+	}
+
+	async designScene(params: {
+		model?: string;
+		systemPrompt?: string;
+		userPrompt?: string;
+		schema?: Record<string, unknown>;
+	}): Promise<unknown> {
+		const json = await this.#userStub.runStructuredChat(
+			{
+				model: params.model,
+				systemPrompt: params.systemPrompt,
+				userPrompt: params.userPrompt,
+				schemaJson: params.schema ? JSON.stringify(params.schema) : undefined,
+			},
+			{},
+			this.#apiKey,
+		);
+		return JSON.parse(json) as unknown;
+	}
+
+	async mapPhrases(params: {
+		model?: string;
+		systemPrompt?: string;
+		userPrompt?: string;
+		schema?: Record<string, unknown>;
+		messageId?: string;
+	}): Promise<unknown> {
+		const json = await this.#userStub.runStructuredChat(
+			{
+				model: params.model,
+				systemPrompt: params.systemPrompt,
+				userPrompt: params.userPrompt,
+				schemaJson: params.schema ? JSON.stringify(params.schema) : undefined,
+				messageId: params.messageId,
+			},
+			{ persistPhrases: true },
+			this.#apiKey,
+		);
+		return JSON.parse(json) as unknown;
+	}
+
+	async compressContext(params: {
+		model?: string;
+		systemPrompt?: string;
+		userPrompt?: string;
+		schema?: Record<string, unknown>;
+	}): Promise<unknown> {
+		const json = await this.#userStub.runStructuredChat(
+			{
+				model: params.model,
+				systemPrompt: params.systemPrompt,
+				userPrompt: params.userPrompt,
+				schemaJson: params.schema ? JSON.stringify(params.schema) : undefined,
+			},
+			{},
+			this.#apiKey,
+		);
+		return JSON.parse(json) as unknown;
+	}
+
+	appendAmbientUtterance(params: { id?: string; text: string; timestamp?: number }) {
+		return this.#userStub.appendAmbientUtterance(params);
+	}
+
+	resetAmbient() {
+		return this.#userStub.resetAmbient();
+	}
+
+	askAmbient(params: {
+		question?: string;
+		targetLanguage?: string | null;
+		model?: string;
+		systemPrompt?: string;
+		userPrompt?: string;
+	}) {
+		return this.#userStub.askAmbient(params, this.#apiKey);
+	}
+
+	translateTurn(params: {
+		messageId: string;
+		text?: string;
+		language?: string;
+		languageKey?: string;
+	}) {
+		return this.#userStub.translateTurn(params, this.#apiKey);
+	}
+
+	synthesizeSpeech(params: {
+		text: string;
+		language?: string;
+		cefr?: CefrLevel;
+	}): Promise<{ audioBytes: Uint8Array; mimeType: string; cached: boolean; model?: string }> {
+		return this.#userStub.synthesizeSpeech(params, this.#apiKey);
+	}
+
+	transcribeAudio(params: {
+		audioBytes: Uint8Array;
+		mimeType: string;
+		fileName: string;
+		model?: string;
+		language?: string;
+		prompt?: string;
+	}): Promise<{ text: string; rawJson: string }> {
+		return this.#userStub.transcribeAudio(params, this.#apiKey);
+	}
+
+	async listInvites(): Promise<InviteRow[]> {
+		const res = await this.#authStub.listInvites({ ...this.#claims, role: this.#effectiveRole });
+		if (!res.ok) {
+			throw new Error(res.error);
+		}
+		return res.invites;
+	}
+
+	async addInvite(email: string, role?: string): Promise<{ email: string; role: "admin" | "member" }> {
+		const res = await this.#authStub.addInvite(
+			{ ...this.#claims, role: this.#effectiveRole },
+			{ email, role },
+		);
+		if (!res.ok) {
+			throw new Error(res.error);
+		}
+		return { email: res.email, role: res.role };
+	}
+
+	async removeInvite(email: string): Promise<{ removed: string }> {
+		const res = await this.#authStub.removeInvite(
+			{ ...this.#claims, role: this.#effectiveRole },
+			email,
+		);
+		if (!res.ok) {
+			throw new Error(res.error);
+		}
+		return { removed: res.removed };
+	}
+}
+
+class OpenSpeakRpcEntrypoint extends RpcTarget {
+	async authenticate(token: string, apiKey?: string): Promise<UserSessionRpc> {
+		const bearer = token?.trim() ?? "";
+		if (!bearer) {
+			throw new Error("Sign in required. Missing authentication token.");
+		}
+		const jwtSecret = env.JWT_SECRET?.trim();
+		if (!jwtSecret) {
+			throw new Error("Server auth is not configured (JWT_SECRET missing).");
+		}
+		const claims = await verifyJwt(bearer, jwtSecret);
+		if (!claims) {
+			throw new Error("Invalid or expired sign-in token. Please sign in again.");
+		}
+
+		const authStub = env.AUTH_DO.getByName("global") as unknown as DurableObjectStub<AuthDO>;
+		let effectiveRole: "admin" | "member" = claims.role;
+		if (claims.provider !== "bouncer") {
+			const allowCheck = await authStub.isEmailAllowed(claims.email);
+			if (!allowCheck.allowed) {
+				throw new Error("Your invite has been revoked.");
+			}
+			effectiveRole = allowCheck.role ?? claims.role;
+		}
+
+		const userStub = env.OPENSPEAK_DO.getByName(
+			claims.sub,
+		) as unknown as DurableObjectStub<OpenSpeakDO>;
+		return new UserSessionRpc(userStub, authStub, claims, effectiveRole, apiKey);
 	}
 }
 
@@ -1270,11 +1558,18 @@ function readCookie(request: Request, name: string): string | undefined {
 
 function isProtectedApiPath(pathname: string): boolean {
 	return (
+		pathname === "/rpc" ||
 		pathname === "/auth/me" ||
 		pathname === "/admin/invites" ||
 		pathname === "/session" ||
 		pathname === "/state" ||
 		pathname.startsWith("/state/") ||
+		pathname === "/profile" ||
+		pathname.startsWith("/srs/") ||
+		pathname === "/map-phrases" ||
+		pathname === "/design-scene" ||
+		pathname === "/compress-context" ||
+		pathname === "/ask-ambient" ||
 		pathname === "/subagent" ||
 		pathname === "/translate-turn" ||
 		pathname === "/tts" ||
@@ -1287,6 +1582,27 @@ function isProtectedApiPath(pathname: string): boolean {
 	);
 }
 
+function httpStatusForRpcError(message: string): number {
+	const lower = message.toLowerCase();
+	if (lower.includes("openai_api_key is not configured")) {
+		return 401;
+	}
+	if (
+		lower.includes("is required") ||
+		lower.includes("are required") ||
+		lower.includes("invalid ") ||
+		lower.includes("missing utterance") ||
+		lower.includes("must be <=") ||
+		lower.includes("set a learning language")
+	) {
+		return 400;
+	}
+	if (lower.includes("did not produce") || lower.includes("openai returned empty")) {
+		return 502;
+	}
+	return 500;
+}
+
 export default {
 	async fetch(request: Request): Promise<Response> {
 		if (request.method === "OPTIONS") {
@@ -1295,11 +1611,20 @@ export default {
 
 		const url = new URL(request.url);
 
+		// Cap'n Web RPC endpoint (HTTP batch + WebSocket) backed by per-user SQLite DO Workers RPC
+		if (url.pathname === "/rpc") {
+			return newWorkersRpcResponse(request, new OpenSpeakRpcEntrypoint());
+		}
+
 		// Public health check (no user data exposed)
 		if (request.method === "GET" && url.pathname === "/health") {
 			return jsonResponse({
 				ok: true,
 				runtime: "cloudflare-durable-object",
+				storage: "sqlite-only",
+				doTransport: "workers-rpc",
+				clientRpc: "capnweb",
+				rpcEndpoint: "/rpc",
 				harness: "@earendil-works/pi-durable",
 				authRequired: true,
 				authMode: "bouncer",
@@ -1483,16 +1808,43 @@ export default {
 			}
 		}
 
-		// Public magic-link auth routes
-		if (
-			(request.method === "POST" && url.pathname === "/auth/request") ||
-			((request.method === "GET" || request.method === "POST") && url.pathname === "/auth/verify")
-		) {
-			const cleanHeaders = new Headers(request.headers);
-			cleanHeaders.delete("x-openspeak-auth-claims");
-			cleanHeaders.delete("x-openspeak-user-id");
-			const forwarded = new Request(request, { headers: cleanHeaders });
-			return authStub.fetch(forwarded);
+		// Public magic-link auth routes (via AuthDO Workers RPC)
+		if (request.method === "POST" && url.pathname === "/auth/request") {
+			const body = (await request.json().catch(() => ({}))) as {
+				email?: string;
+				redirectUri?: string;
+			};
+			const res = await authStub.requestMagicLink({
+				email: body.email ?? "",
+				redirectUri: body.redirectUri,
+				origin: url.origin,
+			});
+			if (!res.ok) {
+				return errorResponse(res.error, res.status);
+			}
+			return jsonResponse(res);
+		}
+
+		if (request.method === "GET" && url.pathname === "/auth/verify") {
+			const token = url.searchParams.get("token")?.trim() ?? "";
+			const html = await authStub.verifyMagicLinkHtml(token);
+			return new Response(html.body, {
+				status: html.status,
+				headers: { "Content-Type": html.contentType },
+			});
+		}
+
+		if (request.method === "POST" && url.pathname === "/auth/verify") {
+			const body = (await request.json().catch(() => ({}))) as {
+				token?: string;
+				email?: string;
+				code?: string;
+			};
+			const res = await authStub.verifyMagicCodeOrToken(body);
+			if (!res.ok) {
+				return errorResponse(res.error, res.status);
+			}
+			return jsonResponse(res);
 		}
 
 		// Serve static PWA assets for non-API GET requests when ASSETS binding is present
@@ -1541,23 +1893,276 @@ export default {
 		}
 
 		if (url.pathname === "/admin/invites") {
-			const adminHeaders = new Headers(request.headers);
-			adminHeaders.set(
-				"x-openspeak-auth-claims",
-				JSON.stringify({ ...claims, role: effectiveRole }),
-			);
-			const forwarded = new Request(request, { headers: adminHeaders });
-			return authStub.fetch(forwarded);
+			const effectiveClaims: AuthJwtClaims = { ...claims, role: effectiveRole };
+			if (request.method === "GET") {
+				const res = await authStub.listInvites(effectiveClaims);
+				return res.ok ? jsonResponse({ invites: res.invites }) : errorResponse(res.error, res.status);
+			}
+			if (request.method === "POST") {
+				const body = (await request.json().catch(() => ({}))) as { email?: string; role?: string };
+				const res = await authStub.addInvite(effectiveClaims, {
+					email: body.email ?? "",
+					role: body.role,
+				});
+				return res.ok ? jsonResponse(res) : errorResponse(res.error, res.status);
+			}
+			if (request.method === "DELETE") {
+				const body = (await request.json().catch(() => ({}))) as { email?: string };
+				const res = await authStub.removeInvite(effectiveClaims, body.email ?? "");
+				return res.ok ? jsonResponse(res) : errorResponse(res.error, res.status);
+			}
+			return errorResponse("Method not allowed.", 405);
 		}
 
-		// Route exclusively to the authenticated user's isolated Durable Object
-		const userHeaders = new Headers(request.headers);
-		userHeaders.delete("x-openspeak-auth-claims");
-		userHeaders.set("x-openspeak-user-id", claims.sub);
-		userHeaders.set("x-openspeak-user-email", claims.email);
-		const userRequest = new Request(request, { headers: userHeaders });
+		// Route exclusively to the authenticated user's isolated per-user SQLite DO via Workers RPC
+		const userStub = env.OPENSPEAK_DO.getByName(
+			claims.sub,
+		) as unknown as DurableObjectStub<OpenSpeakDO>;
+		const requestApiKey = request.headers.get("x-openai-api-key")?.trim() || undefined;
 
-		const stub = env.OPENSPEAK_DO.getByName(claims.sub);
-		return stub.fetch(userRequest);
+		try {
+			if (request.method === "GET" && url.pathname === "/state") {
+				return jsonResponse(await userStub.getState(claims.sub));
+			}
+			if (request.method === "GET" && url.pathname === "/state/pedagogy") {
+				return jsonResponse(await userStub.getPedagogy());
+			}
+			if (request.method === "POST" && url.pathname === "/state/message") {
+				const msg = (await request.json()) as StoredMessage & { languageKey?: string };
+				return jsonResponse(await userStub.upsertMessage(msg, requestApiKey));
+			}
+			if (request.method === "POST" && url.pathname === "/state/meta") {
+				const body = (await request.json()) as {
+					learningLanguage?: string | null;
+					activeVoice?: string | null;
+					activeScene?: Record<string, unknown> | null;
+					memory?: ConversationMemory;
+				};
+				const activeSceneJson =
+					body.activeScene === undefined
+						? undefined
+						: body.activeScene === null
+							? null
+							: JSON.stringify(body.activeScene);
+				return jsonResponse(
+					await userStub.updateMeta(
+						{
+							learningLanguage: body.learningLanguage,
+							activeVoice: body.activeVoice,
+							activeSceneJson,
+							memory: body.memory,
+						},
+						claims.sub,
+					),
+				);
+			}
+			if (request.method === "POST" && url.pathname === "/state/clear") {
+				const body = (await request.json().catch(() => ({}))) as { resetPedagogy?: boolean };
+				return jsonResponse(await userStub.clearState(body, claims.sub));
+			}
+			if (request.method === "POST" && url.pathname === "/profile") {
+				const patch = (await request.json().catch(() => ({}))) as LearnerProfilePatch;
+				return jsonResponse(await userStub.patchProfile(patch));
+			}
+			if (request.method === "POST" && url.pathname === "/proficiency/assess") {
+				const body = (await request.json().catch(() => ({}))) as {
+					languageKey?: string;
+					language?: string;
+					wait?: boolean;
+				};
+				return jsonResponse(await userStub.assessProficiency(body, requestApiKey));
+			}
+			if (request.method === "POST" && url.pathname === "/srs/capture") {
+				const body = (await request.json().catch(() => ({}))) as {
+					languageKey?: string;
+					phrase?: string;
+					translation?: string;
+					literal?: string;
+					contextSentence?: string;
+					category?: string;
+					source?: LexicalSource;
+				};
+				return jsonResponse(await userStub.captureLexicalItem(body));
+			}
+			if (request.method === "GET" && url.pathname === "/srs/due") {
+				const rawLimit = Number.parseInt(url.searchParams.get("limit") || "3", 10);
+				return jsonResponse(
+					await userStub.getDueLexicalItems({
+						languageKey: url.searchParams.get("languageKey"),
+						limit: rawLimit,
+						markInjected: url.searchParams.get("markInjected") === "true",
+					}),
+				);
+			}
+			if (request.method === "POST" && url.pathname === "/briefings/generate") {
+				const body = (await request.json().catch(() => ({}))) as {
+					language?: string;
+					languageKey?: string;
+					topic?: string;
+					seriesTag?: string;
+					islandId?: string;
+				};
+				return jsonResponse(await userStub.generateBriefing(body, requestApiKey));
+			}
+			if (request.method === "GET" && url.pathname === "/briefings") {
+				const rawLimit = Number.parseInt(url.searchParams.get("limit") || "20", 10);
+				return jsonResponse(
+					await userStub.listBriefings({
+						languageKey: url.searchParams.get("languageKey"),
+						limit: rawLimit,
+					}),
+				);
+			}
+			const listenedMatch = url.pathname.match(/^\/briefings\/([^/]+)\/listened$/);
+			if (request.method === "POST" && listenedMatch?.[1]) {
+				const briefingId = decodeURIComponent(listenedMatch[1]);
+				return jsonResponse(await userStub.markBriefingListened(briefingId));
+			}
+			const audioMatch = url.pathname.match(/^\/briefings\/([^/]+)\/audio$/);
+			if (request.method === "GET" && audioMatch?.[1]) {
+				const briefingId = decodeURIComponent(audioMatch[1]);
+				const audio = await userStub.getBriefingAudio(briefingId);
+				return buildRangeAudioResponse(audio, request.headers.get("range"), CORS_HEADERS);
+			}
+			if (request.method === "POST" && url.pathname === "/session") {
+				const body = (await request.json().catch(() => ({}))) as {
+					model?: string;
+					voice?: string;
+					instructions?: string;
+				};
+				const res = await userStub.createRealtimeSession(body, requestApiKey);
+				return new Response(res.payloadJson, {
+					status: res.status,
+					headers: { "Content-Type": "application/json", ...CORS_HEADERS },
+				});
+			}
+			if (request.method === "POST" && url.pathname === "/design-scene") {
+				const body = (await request.json()) as {
+					model?: string;
+					systemPrompt?: string;
+					userPrompt?: string;
+					schema?: Record<string, unknown>;
+				};
+				const content = await userStub.runStructuredChat(
+					{
+						model: body.model,
+						systemPrompt: body.systemPrompt,
+						userPrompt: body.userPrompt,
+						schemaJson: body.schema ? JSON.stringify(body.schema) : undefined,
+					},
+					{},
+					requestApiKey,
+				);
+				return new Response(content, {
+					status: 200,
+					headers: { "Content-Type": "application/json", ...CORS_HEADERS },
+				});
+			}
+			if (request.method === "POST" && url.pathname === "/map-phrases") {
+				const body = (await request.json()) as {
+					model?: string;
+					systemPrompt?: string;
+					userPrompt?: string;
+					schema?: Record<string, unknown>;
+					messageId?: string;
+				};
+				const content = await userStub.runStructuredChat(
+					{
+						model: body.model,
+						systemPrompt: body.systemPrompt,
+						userPrompt: body.userPrompt,
+						schemaJson: body.schema ? JSON.stringify(body.schema) : undefined,
+						messageId: body.messageId,
+					},
+					{ persistPhrases: true },
+					requestApiKey,
+				);
+				return new Response(content, {
+					status: 200,
+					headers: { "Content-Type": "application/json", ...CORS_HEADERS },
+				});
+			}
+			if (request.method === "POST" && url.pathname === "/compress-context") {
+				const body = (await request.json()) as {
+					model?: string;
+					systemPrompt?: string;
+					userPrompt?: string;
+					schema?: Record<string, unknown>;
+				};
+				const content = await userStub.runStructuredChat(
+					{
+						model: body.model,
+						systemPrompt: body.systemPrompt,
+						userPrompt: body.userPrompt,
+						schemaJson: body.schema ? JSON.stringify(body.schema) : undefined,
+					},
+					{},
+					requestApiKey,
+				);
+				return new Response(content, {
+					status: 200,
+					headers: { "Content-Type": "application/json", ...CORS_HEADERS },
+				});
+			}
+			if (request.method === "POST" && url.pathname === "/ambient/utterance") {
+				const body = (await request.json()) as { id?: string; text?: string; timestamp?: number };
+				return jsonResponse(await userStub.appendAmbientUtterance(body));
+			}
+			if (request.method === "POST" && url.pathname === "/ambient/reset") {
+				return jsonResponse(await userStub.resetAmbient());
+			}
+			if (request.method === "POST" && url.pathname === "/ask-ambient") {
+				const body = (await request.json()) as {
+					question?: string;
+					targetLanguage?: string | null;
+					model?: string;
+					systemPrompt?: string;
+					userPrompt?: string;
+				};
+				return jsonResponse(await userStub.askAmbient(body, requestApiKey));
+			}
+			if (request.method === "POST" && url.pathname === "/translate-turn") {
+				const body = (await request.json().catch(() => ({}))) as {
+					messageId?: string;
+					text?: string;
+					language?: string;
+					languageKey?: string;
+				};
+				return jsonResponse(await userStub.translateTurn(body, requestApiKey));
+			}
+			if (request.method === "POST" && url.pathname === "/tts") {
+				const body = (await request.json().catch(() => ({}))) as {
+					text?: string;
+					language?: string;
+					cefr?: CefrLevel;
+				};
+				const result = await userStub.synthesizeSpeech(body, requestApiKey);
+				return new Response(result.audioBytes.slice(), {
+					status: 200,
+					headers: {
+						"Content-Type": result.mimeType,
+						"Content-Length": String(result.audioBytes.byteLength),
+						"Cache-Control": "private, max-age=86400",
+						"X-OpenSpeak-TTS-Cache": result.cached ? "hit" : "miss",
+						"X-OpenSpeak-TTS-Model": result.model ?? "unknown",
+						...CORS_HEADERS,
+					},
+				});
+			}
+			if (request.method === "POST" && url.pathname === "/transcribe") {
+				const contentType = request.headers.get("content-type") ?? "";
+				const rawBody = new Uint8Array(await request.arrayBuffer());
+				const res = await userStub.transcribeAudioRaw(rawBody, contentType, requestApiKey);
+				return new Response(res.bodyText, {
+					status: res.status,
+					headers: { "Content-Type": "application/json", ...CORS_HEADERS },
+				});
+			}
+
+			return errorResponse("Not found.", 404);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : "Unexpected Durable Object error";
+			return errorResponse(message, httpStatusForRpcError(message));
+		}
 	},
 } satisfies ExportedHandler;

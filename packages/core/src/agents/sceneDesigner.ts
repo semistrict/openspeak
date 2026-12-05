@@ -1,5 +1,5 @@
 import type { ModelEnvConfig } from '../config/env';
-import { buildServerHeaders } from '../sync/doClient';
+import { designSceneOnDO } from '../sync/doClient';
 import type {
   LearningScene,
   SceneAmbientProp,
@@ -261,24 +261,16 @@ export async function designLearningScene(
   const serverUrl = config.tokenServerUrl.trim();
 
   if (serverUrl.length > 0) {
-    const endpoint = serverUrl.endsWith('/')
-      ? `${serverUrl}design-scene`
-      : `${serverUrl}/design-scene`;
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: buildServerHeaders(apiKey),
-      body: JSON.stringify({
+    const raw = (await designSceneOnDO(
+      config,
+      {
         model,
         systemPrompt,
         userPrompt,
-        schema: LEARNING_SCENE_JSON_SCHEMA,
-      }),
-    });
-    if (!res.ok) {
-      const text = await res.text();
-      throw new Error(`Scene designer server error (${res.status}): ${text || res.statusText}`);
-    }
-    const raw = (await res.json()) as RawSceneResponse;
+        schema: LEARNING_SCENE_JSON_SCHEMA as unknown as Record<string, unknown>,
+      },
+      apiKey,
+    )) as RawSceneResponse;
     return normalizeDesignedScene(raw, request.language, model);
   }
 

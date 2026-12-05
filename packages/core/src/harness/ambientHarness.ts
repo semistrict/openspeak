@@ -1,5 +1,5 @@
 import type { ModelEnvConfig } from '../config/env';
-import { buildServerHeaders } from '../sync/doClient';
+import { askAmbientOnDO, compressContextOnDO } from '../sync/doClient';
 import {
   createEmptyAmbientContext,
   type AmbientContext,
@@ -122,23 +122,16 @@ export async function compressAmbientContext(
   let parsed: { summary: string; topics: string[] };
 
   if (serverUrl.length > 0) {
-    const endpoint = serverUrl.endsWith('/')
-      ? `${serverUrl}compress-context`
-      : `${serverUrl}/compress-context`;
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: buildServerHeaders(apiKey),
-      body: JSON.stringify({
+    parsed = (await compressContextOnDO(
+      config,
+      {
         model,
         systemPrompt,
         userPrompt,
-        schema: AMBIENT_COMPRESSION_JSON_SCHEMA,
-      }),
-    });
-    if (!res.ok) {
-      throw new Error(`Ambient compression error (${res.status}).`);
-    }
-    parsed = (await res.json()) as { summary: string; topics: string[] };
+        schema: AMBIENT_COMPRESSION_JSON_SCHEMA as unknown as Record<string, unknown>,
+      },
+      apiKey,
+    )) as { summary: string; topics: string[] };
   } else {
     const trimmedKey = apiKey.trim();
     if (!trimmedKey) {
@@ -224,21 +217,15 @@ export async function askAmbientSubagent(
   const serverUrl = config.tokenServerUrl.trim();
 
   if (serverUrl.length > 0) {
-    const endpoint = serverUrl.endsWith('/') ? `${serverUrl}ask-ambient` : `${serverUrl}/ask-ambient`;
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: buildServerHeaders(apiKey),
-      body: JSON.stringify({
+    const data = await askAmbientOnDO(
+      config,
+      {
         question,
         targetLanguage: learningLanguage,
         model,
-      }),
-    });
-    if (!res.ok) {
-      const body = await res.text();
-      throw new Error(`Ambient sub-agent server error (${res.status}): ${body || res.statusText}`);
-    }
-    const data = (await res.json()) as { answer?: string };
+      },
+      apiKey,
+    );
     return data.answer?.trim() || 'I could not answer that from the ambient transcript.';
   }
 

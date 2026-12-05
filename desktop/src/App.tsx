@@ -45,6 +45,7 @@ import {
   translateUserTurnOnDO,
   type AuthUser,
   type BriefingSegment,
+  type CefrLevel,
   type ChatMessage,
   type ChatState,
   type ConnectionState,
@@ -66,6 +67,7 @@ import {
 import { BriefingCard } from './components/BriefingCard';
 import { ChatView } from './components/ChatView';
 import { CloseIcon, HeadphonesIcon, LoadingDotsIcon, MicIcon, MicOffIcon } from './components/Icons';
+import { OnboardingStage } from './components/OnboardingStage';
 import { SceneStage } from './components/SceneStage';
 import { SettingsModal } from './components/SettingsModal';
 import type { BuddyMood } from './components/VoiceBuddy';
@@ -388,6 +390,7 @@ export function App() {
   const isPttPressedRef = useRef(isPttPressed);
   isPttPressedRef.current = isPttPressed;
   const autoConnectAttemptedRef = useRef(false);
+  const silentAutoConnectRef = useRef(false);
 
   const clientRef = useRef<DesktopRealtimeClient | null>(null);
   const ambientRef = useRef<DesktopAmbientListener | null>(null);
@@ -399,6 +402,7 @@ export function App() {
   const ambientCompressingRef = useRef(false);
   const pedagogyRefreshInFlightRef = useRef(false);
   const pendingBriefingCueRef = useRef<ListeningBriefing | null>(null);
+  const pendingWelcomeCueRef = useRef<{ language: string; cefr: CefrLevel } | null>(null);
   const syncedMsgDigestRef = useRef<Map<string, string>>(new Map());
   const lastMetaDigestRef = useRef('');
 
@@ -705,6 +709,7 @@ export function App() {
       trimmed.startsWith('[Scene ') ||
       trimmed.startsWith('[Tapped scene ') ||
       trimmed.startsWith('[Briefing ') ||
+      trimmed.startsWith('[Onboarding ') ||
       !lang ||
       message.contextualTranslation ||
       !cfg.tokenServerUrl ||
@@ -1504,15 +1509,25 @@ export function App() {
     const rt = new DesktopRealtimeClient({
       onStateChange: state => {
         setConnectionState(state);
-        if (state === 'connected' && pendingBriefingCueRef.current) {
-          const queued = pendingBriefingCueRef.current;
-          pendingBriefingCueRef.current = null;
-          window.setTimeout(() => {
-            clientRef.current?.sendBriefingDiscussionCue(queued);
-          }, 150);
+        if (state === 'connected') {
+          silentAutoConnectRef.current = false;
+          if (pendingWelcomeCueRef.current) {
+            const cue = pendingWelcomeCueRef.current;
+            pendingWelcomeCueRef.current = null;
+            window.setTimeout(() => {
+              clientRef.current?.sendWelcomeGreetingCue(cue.language, cue.cefr);
+            }, 180);
+          } else if (pendingBriefingCueRef.current) {
+            const queued = pendingBriefingCueRef.current;
+            pendingBriefingCueRef.current = null;
+            window.setTimeout(() => {
+              clientRef.current?.sendBriefingDiscussionCue(queued);
+            }, 150);
+          }
         }
         if (state === 'disconnected' || state === 'error') {
           pendingBriefingCueRef.current = null;
+          pendingWelcomeCueRef.current = null;
           setSessionMode(prev => (prev === 'talk' ? 'idle' : prev));
         }
       },
@@ -1523,7 +1538,14 @@ export function App() {
         setSpeakerLevel(speaker);
         setIsAssistantSpeaking(speaking);
       },
-      onError: message => setErrorMessage(message),
+      onError: message => {
+        if (silentAutoConnectRef.current) {
+          silentAutoConnectRef.current = false;
+          void window.openspeak.log('WEBRTC:SILENT_AUTOCONNECT', message);
+          return;
+        }
+        setErrorMessage(message);
+      },
     });
 
     const amb = new DesktopAmbientListener({
@@ -1617,17 +1639,69 @@ export function App() {
     }
   }, [hasCredentials, sessionMode]);
 
-  // Automatically connect Realtime voice (in PTT standby by default) once app hydrates with credentials
+  // Automatically connect Realtime voice (in PTT standby by default) once app hydrates with credentials & a chosen language
   useEffect(() => {
-    if (!hydrated || !hasCredentials || sessionMode === 'ambient' || isWebRuntime()) {
+    if (!hydrated || !hasCredentials || !chat.learningLanguage || sessionMode === 'ambient') {
       return;
     }
     if (autoConnectAttemptedRef.current) {
       return;
     }
     autoConnectAttemptedRef.current = true;
+    silentAutoConnectRef.current = isWebRuntime();
     void connectVoiceSession();
-  }, [connectVoiceSession, hasCredentials, hydrated, sessionMode]);
+  }, [chat.learningLanguage, connectVoiceSession, hasCredentials, hydrated, sessionMode]);
+
+  const handleCompleteOnboarding = useCallback(
+    (language: string, cefr: CefrLevel) => {
+      const cleanLang = language.trim();
+      if (!cleanLang) {
+        return;
+      }
+      const now = Date.now();
+      const langKey = normalizeLanguageKey(cleanLang) ?? cleanLang.toLowerCase();
+      const cfg = configRef.current;
+      const resolvedVoice = resolveVoiceForLanguage(cleanLang, cfg);
+
+      const seededProficiency = createEmptyProficiency(langKey, cleanLang, {
+        initialCefr: cefr,
+        selfReportedCefr: cefr,
+        now,
+      });
+
+      const nextChat: ChatState = {
+        ...chatRef.current,
+        learningLanguage: cleanLang,
+        activeVoice: resolvedVoice,
+        proficiencyByLanguage: {
+          ...(chatRef.current.proficiencyByLanguage ?? {}),
+          [langKey]: seededProficiency,
+        },
+      };
+      chatRef.current = nextChat;
+      setChat(nextChat);
+
+      if (cfg.tokenServerUrl && authUserRef.current) {
+        void syncMetaToDO(
+          cfg,
+          { learningLanguage: cleanLang, activeVoice: resolvedVoice },
+          apiKeyRef.current,
+        );
+        void patchLearnerProfileOnDO(
+          cfg,
+          { languageKey: langKey, selfReportedCefr: cefr },
+          apiKeyRef.current,
+        );
+      }
+
+      // Connect immediately inside the user's Start tap gesture (guarantees iOS/Safari audio & mic unlock!)
+      autoConnectAttemptedRef.current = true;
+      silentAutoConnectRef.current = false;
+      pendingWelcomeCueRef.current = { language: cleanLang, cefr };
+      void connectVoiceSession();
+    },
+    [connectVoiceSession],
+  );
 
   // Keep fresh-session boundary live when returning to an open window hours later
   useEffect(() => {
@@ -1991,8 +2065,15 @@ export function App() {
           <button
             className={`icon-btn ${!hasCredentials ? 'highlight' : ''}`}
             onClick={() => setShowSettings(true)}
+            title={authUser?.email || 'Settings'}
           >
-            {authUser ? authUser.email.split('@')[0] : !hasCredentials ? 'Sign In' : 'Settings'}
+            {authUser
+              ? authUser.email.startsWith('usr_')
+                ? 'Account'
+                : authUser.email.split('@')[0]
+              : !hasCredentials
+                ? 'Sign In'
+                : 'Settings'}
           </button>
         </div>
       </header>
@@ -2006,205 +2087,218 @@ export function App() {
         </div>
       ) : null}
 
-      <ChatView
-        messages={chat.messages}
-        connectionState={connectionState}
-        sessionMode={sessionMode}
-        learningLanguage={chat.learningLanguage}
-        hasCredentials={hasCredentials}
-        buddyMood={buddyMood}
-        activeLevel={activeLevel}
-        freshSessionGapMs={config.freshSessionGapMs}
-        sessionNow={sessionNow}
-        voiceInputMode={voiceInputMode}
-        isPttPressed={isPttPressed}
-        speakingMessageId={speakingMessageId}
-        loadingAudioMessageId={loadingAudioMessageId}
-        briefingId={chat.activeBriefing?.id ?? null}
-        briefingCreatedAt={chat.activeBriefing?.createdAt ?? null}
-        briefingNode={
-          chat.activeBriefing ? (
-            <BriefingCard
-              briefing={chat.activeBriefing}
-              config={config}
-              apiKey={effectiveApiKey}
-              speakingMessageId={speakingMessageId}
-              loadingAudioMessageId={loadingAudioMessageId}
-              onSpeakPhrase={(id, text, lang) => void handleSpeakTranslation(id, text, lang)}
-              onDiscuss={briefing => void handleDiscussBriefing(briefing)}
-              onListened={handleBriefingListened}
-              onPhraseHold={handleBriefingPhraseHold}
-            />
-          ) : null
-        }
-        sceneId={chat.scene?.id ?? null}
-        sceneCreatedAt={chat.scene?.createdAt ?? null}
-        sceneNode={
-          chat.scene ? (
-            <SceneStage
-              scene={chat.scene}
-              onSelectItem={handleSelectSceneItem}
-            />
-          ) : null
-        }
-        statusBanner={
-          isGeneratingBriefing
-            ? 'Crafting your story…'
-            : isDesigningScene
-              ? 'Designing interactive scene…'
-              : null
-        }
-        onSpeakTranslation={(id, text, lang) => void handleSpeakTranslation(id, text, lang)}
-        onRequestPhraseMap={triggerPhraseMapping}
-        onPhraseHold={handleChatPhraseHold}
-      />
+      {hydrated && hasCredentials && !chat.learningLanguage && chat.messages.length === 0 ? (
+        <OnboardingStage
+          buddyMood={buddyMood}
+          activeLevel={activeLevel}
+          busy={connectionState === 'connecting'}
+          onComplete={handleCompleteOnboarding}
+        />
+      ) : (
+        <>
+          <ChatView
+            messages={chat.messages}
+            connectionState={connectionState}
+            sessionMode={sessionMode}
+            learningLanguage={chat.learningLanguage}
+            hasCredentials={hasCredentials}
+            buddyMood={buddyMood}
+            activeLevel={activeLevel}
+            freshSessionGapMs={config.freshSessionGapMs}
+            sessionNow={sessionNow}
+            voiceInputMode={voiceInputMode}
+            isPttPressed={isPttPressed}
+            speakingMessageId={speakingMessageId}
+            loadingAudioMessageId={loadingAudioMessageId}
+            briefingId={chat.activeBriefing?.id ?? null}
+            briefingCreatedAt={chat.activeBriefing?.createdAt ?? null}
+            briefingNode={
+              chat.activeBriefing ? (
+                <BriefingCard
+                  briefing={chat.activeBriefing}
+                  config={config}
+                  apiKey={effectiveApiKey}
+                  speakingMessageId={speakingMessageId}
+                  loadingAudioMessageId={loadingAudioMessageId}
+                  onSpeakPhrase={(id, text, lang) => void handleSpeakTranslation(id, text, lang)}
+                  onDiscuss={briefing => void handleDiscussBriefing(briefing)}
+                  onListened={handleBriefingListened}
+                  onPhraseHold={handleBriefingPhraseHold}
+                />
+              ) : null
+            }
+            sceneId={chat.scene?.id ?? null}
+            sceneCreatedAt={chat.scene?.createdAt ?? null}
+            sceneNode={
+              chat.scene ? (
+                <SceneStage
+                  scene={chat.scene}
+                  onSelectItem={handleSelectSceneItem}
+                />
+              ) : null
+            }
+            statusBanner={
+              isGeneratingBriefing
+                ? 'Crafting your story…'
+                : isDesigningScene
+                  ? 'Designing interactive scene…'
+                  : null
+            }
+            onSpeakTranslation={(id, text, lang) => void handleSpeakTranslation(id, text, lang)}
+            onRequestPhraseMap={triggerPhraseMapping}
+            onPhraseHold={handleChatPhraseHold}
+          />
 
-      <footer className="voice-bar">
-        {sessionMode === 'ambient' || chat.ambient.utterances.length > 0 ? (
-          <div className="ask-row">
-            <input
-              className="ask-input"
-              placeholder={
-                sessionMode === 'ambient'
-                  ? 'Ask about what’s playing…'
-                  : 'Ask about overheard TV show…'
-              }
-              value={askText}
-              onChange={e => setAskText(e.target.value)}
-              onKeyDown={e => {
-                if (e.key === 'Enter') {
-                  void handleAskAmbient();
-                }
-              }}
-            />
-            <button
-              className="ask-btn"
-              disabled={!askText.trim() || isAskingAmbient}
-              onClick={() => void handleAskAmbient()}
-            >
-              {isAskingAmbient ? '…' : 'Ask'}
-            </button>
-          </div>
-        ) : null}
+          <footer className="voice-bar">
+            {sessionMode === 'ambient' || chat.ambient.utterances.length > 0 ? (
+              <div className="ask-row">
+                <input
+                  className="ask-input"
+                  placeholder={
+                    sessionMode === 'ambient'
+                      ? 'Ask about what’s playing…'
+                      : 'Ask about overheard TV show…'
+                  }
+                  value={askText}
+                  onChange={e => setAskText(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') {
+                      void handleAskAmbient();
+                    }
+                  }}
+                />
+                <button
+                  className="ask-btn"
+                  disabled={!askText.trim() || isAskingAmbient}
+                  onClick={() => void handleAskAmbient()}
+                >
+                  {isAskingAmbient ? '…' : 'Ask'}
+                </button>
+              </div>
+            ) : null}
 
-        {connectionState === 'connected' || connectionState === 'connecting' || sessionMode === 'ambient' ? (
-          <div className="meter-strip">
-            <span className="meter-label">
-              {sessionMode === 'ambient'
-                ? 'Ambient listening (silent mode · 1h auto-reset)'
-                : connectionState === 'connecting'
-                  ? 'Connecting tutor…'
-                  : isAssistantSpeaking
-                    ? 'Tutor speaking…'
-                    : voiceInputMode === 'ptt'
-                      ? isPttPressed
-                        ? 'Listening… release to send'
-                        : 'Ready · Hold to Talk (or Space)'
-                      : isMuted
-                        ? 'Mic muted'
-                        : 'Listening…'}
-            </span>
-            <div className="meter-bars">
-              {meterHeights.map((h, i) => (
-                <span key={i} className="meter-bar" style={{ height: h }} />
-              ))}
-            </div>
-          </div>
-        ) : null}
+            {connectionState === 'connected' || connectionState === 'connecting' || sessionMode === 'ambient' ? (
+              <div className="meter-strip">
+                <span className="meter-label">
+                  {sessionMode === 'ambient'
+                    ? 'Ambient listening (silent mode · 1h auto-reset)'
+                    : connectionState === 'connecting'
+                      ? 'Connecting tutor…'
+                      : isAssistantSpeaking
+                        ? 'Tutor speaking…'
+                        : voiceInputMode === 'ptt'
+                          ? isPttPressed
+                            ? 'Listening… release to send'
+                            : 'Ready · Hold to Talk (or Space)'
+                          : isMuted
+                            ? 'Mic muted'
+                            : 'Listening…'}
+                </span>
+                <div className="meter-bars">
+                  {meterHeights.map((h, i) => (
+                    <span key={i} className="meter-bar" style={{ height: h }} />
+                  ))}
+                </div>
+              </div>
+            ) : null}
 
-        <div className="controls-row">
-          {voiceInputMode === 'ptt' && sessionMode !== 'ambient' ? (
-            <button
-              type="button"
-              className={`btn-primary ${
-                isPttPressed
-                  ? 'live ptt-active'
-                  : connectionState === 'connecting'
-                    ? 'connecting'
+            <div className="controls-row">
+              {voiceInputMode === 'ptt' && sessionMode !== 'ambient' ? (
+                <button
+                  type="button"
+                  className={`btn-primary ${
+                    isPttPressed
+                      ? 'live ptt-active'
+                      : connectionState === 'connecting'
+                        ? 'connecting'
+                        : connectionState === 'connected'
+                          ? 'ptt-ready'
+                          : ''
+                  }`}
+                  disabled={connectionState === 'connecting'}
+                  onPointerDown={e => {
+                    e.preventDefault();
+                    silentAutoConnectRef.current = false;
+                    handlePttStart();
+                  }}
+                  onPointerUp={() => handlePttStop()}
+                  onPointerCancel={() => handlePttStop()}
+                >
+                  {connectionState === 'connecting'
+                    ? 'Connecting…'
                     : connectionState === 'connected'
-                      ? 'ptt-ready'
-                      : ''
-              }`}
-              disabled={connectionState === 'connecting'}
-              onPointerDown={e => {
-                e.preventDefault();
-                handlePttStart();
-              }}
-              onPointerUp={() => handlePttStop()}
-              onPointerCancel={() => handlePttStop()}
-            >
-              {connectionState === 'connecting'
-                ? 'Connecting…'
-                : connectionState === 'connected'
-                  ? isPttPressed
-                    ? 'Release to Send'
-                    : 'Hold to Talk'
-                  : hasCredentials
-                    ? isWebRuntime()
-                      ? 'Tap to Connect'
-                      : 'Reconnect'
-                    : 'Sign In to Talk'}
-            </button>
-          ) : (
-            <button
-              type="button"
-              className={`btn-primary ${
-                connectionState === 'connected'
-                  ? 'live'
-                  : connectionState === 'connecting'
-                    ? 'connecting'
-                    : ''
-              }`}
-              onClick={() => void handleToggleTalk()}
-            >
-              {connectionState === 'connected'
-                ? 'Stop Talking'
-                : connectionState === 'connecting'
-                  ? 'Connecting…'
-                  : 'Start Talking'}
-            </button>
-          )}
-
-          {chat.learningLanguage && authUser && config.tokenServerUrl ? (
-            <button
-              type="button"
-              className={`btn-story ${chat.activeBriefing ? 'active' : ''}`}
-              disabled={isGeneratingBriefing}
-              onClick={() => void handleGenerateBriefing()}
-              title="Craft a short personalized listening story"
-            >
-              {isGeneratingBriefing ? (
-                <LoadingDotsIcon size={16} />
+                      ? isPttPressed
+                        ? 'Release to Send'
+                        : 'Hold to Talk'
+                      : hasCredentials
+                        ? 'Hold to Talk'
+                        : 'Sign In to Talk'}
+                </button>
               ) : (
-                <>
-                  <HeadphonesIcon size={15} />
-                  <span>Story</span>
-                </>
+                <button
+                  type="button"
+                  className={`btn-primary ${
+                    connectionState === 'connected'
+                      ? 'live'
+                      : connectionState === 'connecting'
+                        ? 'connecting'
+                        : ''
+                  }`}
+                  onClick={() => {
+                    silentAutoConnectRef.current = false;
+                    void handleToggleTalk();
+                  }}
+                >
+                  {connectionState === 'connected'
+                    ? 'Stop Talking'
+                    : connectionState === 'connecting'
+                      ? 'Connecting…'
+                      : 'Start Talking'}
+                </button>
               )}
-            </button>
-          ) : null}
 
-          {voiceInputMode === 'vad' && connectionState === 'connected' ? (
-            <button
-              type="button"
-              className={`btn-mute ${isMuted ? 'muted' : ''}`}
-              onClick={handleToggleMute}
-              title={isMuted ? 'Unmute mic' : 'Mute mic'}
-              aria-label={isMuted ? 'Unmute mic' : 'Mute mic'}
-            >
-              {isMuted ? <MicOffIcon size={16} /> : <MicIcon size={16} />}
-            </button>
-          ) : (
-            <button
-              type="button"
-              className={`btn-secondary ${sessionMode === 'ambient' ? 'active' : ''}`}
-              onClick={() => void handleToggleAmbient()}
-            >
-              {sessionMode === 'ambient' ? 'Stop Listen' : 'Listen'}
-            </button>
-          )}
-        </div>
-      </footer>
+              {chat.learningLanguage && authUser && config.tokenServerUrl ? (
+                <button
+                  type="button"
+                  className={`btn-story ${chat.activeBriefing ? 'active' : ''}`}
+                  disabled={isGeneratingBriefing}
+                  onClick={() => void handleGenerateBriefing()}
+                  title="Craft a short personalized listening story"
+                >
+                  {isGeneratingBriefing ? (
+                    <LoadingDotsIcon size={16} />
+                  ) : (
+                    <>
+                      <HeadphonesIcon size={15} />
+                      <span>Story</span>
+                    </>
+                  )}
+                </button>
+              ) : null}
+
+              {voiceInputMode === 'vad' && connectionState === 'connected' ? (
+                <button
+                  type="button"
+                  className={`btn-mute ${isMuted ? 'muted' : ''}`}
+                  onClick={handleToggleMute}
+                  title={isMuted ? 'Unmute mic' : 'Mute mic'}
+                  aria-label={isMuted ? 'Unmute mic' : 'Mute mic'}
+                >
+                  {isMuted ? <MicOffIcon size={16} /> : <MicIcon size={16} />}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className={`btn-secondary ${sessionMode === 'ambient' ? 'active' : ''}`}
+                  onClick={() => void handleToggleAmbient()}
+                >
+                  {sessionMode === 'ambient' ? 'Stop Listen' : 'Listen'}
+                </button>
+              )}
+            </div>
+          </footer>
+        </>
+      )}
 
       {showSettings ? (
         <SettingsModal

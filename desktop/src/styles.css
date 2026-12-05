@@ -134,6 +134,10 @@ html, body, #root {
 .icon-btn {
   height: 30px;
   padding: 0 11px;
+  max-width: 132px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   border-radius: 999px;
   background: var(--surface-tint);
   border: 2px solid var(--ink);
@@ -1455,6 +1459,183 @@ html[data-platform="web"] .phrase-popover {
   font-size: 12px;
   line-height: 1.45;
   color: var(--ink-soft);
+}
+
+/* First-User Onboarding Stage */
+.onboarding-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 16px 14px max(22px, env(safe-area-inset-bottom));
+  display: flex;
+  flex-direction: column;
+}
+
+.onboarding-stage {
+  margin: auto 0;
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+}
+
+.onboarding-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 6px;
+}
+
+.onboarding-title {
+  margin: 2px 0 0;
+  font-family: var(--font-display);
+  font-size: 21px;
+  font-weight: 900;
+  letter-spacing: -0.02em;
+  line-height: 1.18;
+  color: var(--ink);
+}
+
+.onboarding-sub {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--ink-soft);
+  max-width: 300px;
+}
+
+.onboarding-lang-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.onboarding-lang-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  padding: 9px 12px;
+  border-radius: 15px;
+  background: var(--surface);
+  border: 2px solid var(--ink);
+  box-shadow: 0 3px 0 var(--ink);
+  cursor: pointer;
+  text-align: left;
+  transition: transform 0.08s ease, box-shadow 0.08s ease, background 0.1s ease;
+}
+
+.onboarding-lang-card:hover {
+  background: var(--bg);
+}
+
+.onboarding-lang-card:active {
+  transform: translateY(2px);
+  box-shadow: 0 1px 0 var(--ink);
+}
+
+.onboarding-lang-card.active {
+  background: var(--sun);
+}
+
+.onboarding-lang-native {
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 800;
+  color: var(--ink);
+  line-height: 1.2;
+}
+
+.onboarding-lang-en {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-soft);
+}
+
+.onboarding-custom-input {
+  width: 100%;
+  height: 38px;
+  padding: 0 12px;
+  border-radius: 13px;
+  border: 2px solid var(--ink);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+  outline: none;
+}
+
+.onboarding-custom-input:focus {
+  background: #ffffff;
+  box-shadow: 0 0 0 2px var(--sun);
+}
+
+.onboarding-level-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.onboarding-section-label {
+  font-family: var(--font-display);
+  font-size: 11.5px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ink-soft);
+  padding-left: 2px;
+}
+
+.onboarding-level-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.onboarding-level-pill {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 2px;
+  padding: 8px 6px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 2px solid var(--ink);
+  box-shadow: 0 2.5px 0 var(--ink);
+  cursor: pointer;
+  transition: transform 0.08s ease, box-shadow 0.08s ease, background 0.1s ease;
+}
+
+.onboarding-level-pill:active {
+  transform: translateY(1.5px);
+  box-shadow: 0 1px 0 var(--ink);
+}
+
+.onboarding-level-pill.active {
+  background: var(--mint-soft);
+}
+
+.onboarding-level-title {
+  font-family: var(--font-display);
+  font-size: 12px;
+  font-weight: 800;
+  color: var(--ink);
+  line-height: 1.15;
+}
+
+.onboarding-level-sub {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--ink-soft);
+  line-height: 1.15;
+}
+
+.onboarding-start-btn {
+  width: 100%;
+  flex: 0 0 auto;
+  height: 50px;
+  font-size: 16px;
+  margin-top: 2px;
 }
 
 /* Settings: My Learning & Profile Card */

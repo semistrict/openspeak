@@ -1,6 +1,6 @@
 import type { EmitterSubscription } from 'react-native';
 import { resolveVoiceForLanguage, type ModelEnvConfig } from '../config/env';
-import { buildServerHeaders } from '../sync/doClient';
+import { createRealtimeSessionOnDO } from '../sync/doClient';
 import { audioBridge } from '../native/audio';
 import type {
   ChatMessage,
@@ -305,11 +305,9 @@ export class OpenSpeakRealtimeClient {
   ): Promise<{ token: string; resolvedVoice: string }> {
     const serverUrl = config.tokenServerUrl.trim();
     if (serverUrl.length > 0) {
-      const endpoint = serverUrl.endsWith('/') ? `${serverUrl}session` : `${serverUrl}/session`;
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: buildServerHeaders(apiKey),
-        body: JSON.stringify({
+      const data = await createRealtimeSessionOnDO(
+        config,
+        {
           model: config.realtimeModel,
           voice,
           instructions: buildInstructions(
@@ -318,13 +316,9 @@ export class OpenSpeakRealtimeClient {
             context.scene,
             context.pedagogy,
           ),
-        }),
-      });
-      if (!res.ok) {
-        const body = await res.text();
-        throw new Error(`Token server error (${res.status}): ${body || res.statusText}`);
-      }
-      const data = (await res.json()) as ClientSecretResponse;
+        },
+        apiKey,
+      );
       const token = data.value ?? data.client_secret?.value;
       if (!token) {
         throw new Error('Token server response did not include an ephemeral secret.');

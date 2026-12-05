@@ -3,7 +3,7 @@ import {
   getCefrPedagogyDirective,
   getCorrectionStyleDirective,
 } from '../pedagogy/proficiency';
-import { buildServerHeaders } from '../sync/doClient';
+import { compressContextOnDO } from '../sync/doClient';
 import type {
   ChatMessage,
   ChatState,
@@ -471,24 +471,16 @@ export async function compressConversationContext(
   let parsed: RawMemoryResponse;
 
   if (serverUrl.length > 0) {
-    const endpoint = serverUrl.endsWith('/')
-      ? `${serverUrl}compress-context`
-      : `${serverUrl}/compress-context`;
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: buildServerHeaders(apiKey),
-      body: JSON.stringify({
+    parsed = (await compressContextOnDO(
+      config,
+      {
         model,
         systemPrompt,
         userPrompt,
-        schema: CONTEXT_COMPRESSION_JSON_SCHEMA,
-      }),
-    });
-    if (!res.ok) {
-      const text = await res.text();
-      throw new Error(`Compression server error (${res.status}): ${text || res.statusText}`);
-    }
-    parsed = (await res.json()) as RawMemoryResponse;
+        schema: CONTEXT_COMPRESSION_JSON_SCHEMA as unknown as Record<string, unknown>,
+      },
+      apiKey,
+    )) as RawMemoryResponse;
   } else {
     const trimmedKey = apiKey.trim();
     if (!trimmedKey) {

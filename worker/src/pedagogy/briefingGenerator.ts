@@ -1236,12 +1236,10 @@ function parseByteRange(
 	};
 }
 
-export function buildBriefingAudioResponse(
+export function readBriefingAudio(
 	sql: BriefingSqlStorage,
 	briefingId: string,
-	rangeHeader: string | null | undefined,
-	corsHeaders: Record<string, string> = {},
-): Response {
+): { audioBytes: Uint8Array; mimeType: string } | null {
 	ensureBriefingTables(sql);
 	const rows = sql
 		.exec<BriefingAudioRow>(
@@ -1253,6 +1251,20 @@ export function buildBriefingAudioResponse(
 	const row = rows[0];
 	const audioBytes = toUint8Array(row?.audio_bytes);
 	if (!row || !audioBytes || audioBytes.byteLength === 0) {
+		return null;
+	}
+	return {
+		audioBytes: audioBytes.slice(),
+		mimeType: row.mime_type || "audio/mpeg",
+	};
+}
+
+export function buildRangeAudioResponse(
+	audio: { audioBytes: Uint8Array; mimeType: string } | null,
+	rangeHeader: string | null | undefined,
+	corsHeaders: Record<string, string> = {},
+): Response {
+	if (!audio || audio.audioBytes.byteLength === 0) {
 		return new Response(JSON.stringify({ error: "Briefing audio not found" }), {
 			status: 404,
 			headers: {
@@ -1262,8 +1274,9 @@ export function buildBriefingAudioResponse(
 		});
 	}
 
+	const audioBytes = audio.audioBytes;
 	const totalLength = audioBytes.byteLength;
-	const mimeType = row.mime_type || "audio/mpeg";
+	const mimeType = audio.mimeType || "audio/mpeg";
 	const baseHeaders: Record<string, string> = {
 		"Content-Type": mimeType,
 		"Accept-Ranges": "bytes",
@@ -1303,6 +1316,15 @@ export function buildBriefingAudioResponse(
 			"Content-Length": String(chunk.byteLength),
 		},
 	});
+}
+
+export function buildBriefingAudioResponse(
+	sql: BriefingSqlStorage,
+	briefingId: string,
+	rangeHeader: string | null | undefined,
+	corsHeaders: Record<string, string> = {},
+): Response {
+	return buildRangeAudioResponse(readBriefingAudio(sql, briefingId), rangeHeader, corsHeaders);
 }
 
 function makeBriefingId(now: number): string {

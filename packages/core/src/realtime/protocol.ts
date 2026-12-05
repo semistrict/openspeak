@@ -654,7 +654,8 @@ export function applyRealtimeEventToMessages(
         item.role === 'user' &&
         (initialText.startsWith('[Scene ') ||
           initialText.startsWith('[Tapped scene ') ||
-          initialText.startsWith('[Briefing '))
+          initialText.startsWith('[Briefing ') ||
+          initialText.startsWith('[Onboarding '))
       ) {
         return messages;
       }

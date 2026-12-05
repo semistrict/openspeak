@@ -14,23 +14,6 @@ const MAGIC_LINK_TTL_MS = 15 * 60 * 1000;
 const MAX_REQUESTS_PER_WINDOW = 5;
 const MAX_CODE_ATTEMPTS = 5;
 
-const CORS_HEADERS: Record<string, string> = {
-	"Access-Control-Allow-Origin": "*",
-	"Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-	"Access-Control-Allow-Headers": "Content-Type, Authorization, X-OpenAI-Api-Key",
-};
-
-function jsonResponse(data: unknown, status = 200): Response {
-	return new Response(JSON.stringify(data), {
-		status,
-		headers: { "Content-Type": "application/json", ...CORS_HEADERS },
-	});
-}
-
-function errorResponse(message: string, status = 400): Response {
-	return jsonResponse({ error: message }, status);
-}
-
 function escapeHtml(text: string): string {
 	return text
 		.replace(/&/g, "&amp;")
@@ -148,6 +131,17 @@ export interface AuthUser {
 	email: string;
 	role: "admin" | "member";
 }
+
+export type InviteRow = {
+	email: string;
+	role: string;
+	invited_by: string | null;
+	created_at: number;
+};
+
+export type AuthRpcResult<T extends Record<string, unknown>> =
+	| ({ ok: true } & T)
+	| { ok: false; status: number; error: string };
 
 export class AuthDO extends DurableObject<Env> {
 	constructor(ctx: DurableObjectState, doEnv: Env) {
@@ -273,299 +267,296 @@ export class AuthDO extends DurableObject<Env> {
 		return { allowed: true, role: invite.role };
 	}
 
-	async fetch(request: Request): Promise<Response> {
-		if (request.method === "OPTIONS") {
-			return new Response(null, { status: 204, headers: CORS_HEADERS });
+	async requestMagicLink(params: {
+		email: string;
+		redirectUri?: string;
+		origin: string;
+	}): Promise<AuthRpcResult<{ email: string; expiresInSeconds: number }>> {
+		const email = normalizeEmail(params.email ?? "");
+		if (!isValidEmail(email)) {
+			return { ok: false, status: 400, error: "Please enter a valid email address." };
 		}
 
-		const url = new URL(request.url);
+		const invite = this.#getInvite(email);
+		if (!invite) {
+			return { ok: false, status: 403, error: "This email is not on the OpenSpeak invite list." };
+		}
 
-		try {
-			// Request a magic link + 6-digit code email (invite-only!)
-			if (request.method === "POST" && url.pathname === "/auth/request") {
-				const body = (await request.json().catch(() => ({}))) as {
-					email?: string;
-					redirectUri?: string;
-				};
-				const email = normalizeEmail(body.email ?? "");
-				if (!isValidEmail(email)) {
-					return errorResponse("Please enter a valid email address.", 400);
-				}
+		const now = Date.now();
+		const windowStart = now - MAGIC_LINK_TTL_MS;
+		// Clean up expired records opportunistically
+		this.ctx.storage.sql.exec("DELETE FROM magic_links WHERE expires_at < ?", now - 60_000);
 
-				const invite = this.#getInvite(email);
-				if (!invite) {
-					return errorResponse("This email is not on the OpenSpeak invite list.", 403);
-				}
+		const recentCountRow = this.ctx.storage.sql
+			.exec<{ cnt: number }>(
+				"SELECT COUNT(*) AS cnt FROM magic_links WHERE email = ? AND created_at >= ?",
+				email,
+				windowStart,
+			)
+			.toArray()[0];
 
-				const now = Date.now();
-				const windowStart = now - MAGIC_LINK_TTL_MS;
-				// Clean up expired records opportunistically
-				this.ctx.storage.sql.exec("DELETE FROM magic_links WHERE expires_at < ?", now - 60_000);
+		if ((recentCountRow?.cnt ?? 0) >= MAX_REQUESTS_PER_WINDOW) {
+			return {
+				ok: false,
+				status: 429,
+				error: "Too many sign-in emails requested. Please check your inbox or wait a few minutes.",
+			};
+		}
 
-				const recentCountRow = this.ctx.storage.sql
-					.exec<{ cnt: number }>(
-						"SELECT COUNT(*) AS cnt FROM magic_links WHERE email = ? AND created_at >= ?",
-						email,
-						windowStart,
-					)
-					.toArray()[0];
+		const magicToken = randomUrlToken(32);
+		const code = randomSixDigitCode();
+		const tokenHash = await sha256Hex(magicToken);
+		const codeHash = await sha256Hex(`${email}:${code}`);
+		const safeRedirect = isSafeRedirectUri(params.redirectUri);
 
-				if ((recentCountRow?.cnt ?? 0) >= MAX_REQUESTS_PER_WINDOW) {
-					return errorResponse(
-						"Too many sign-in emails requested. Please check your inbox or wait a few minutes.",
-						429,
-					);
-				}
+		this.ctx.storage.sql.exec(
+			`INSERT INTO magic_links (token_hash, code_hash, email, redirect_uri, created_at, expires_at, attempts)
+			 VALUES (?, ?, ?, ?, ?, ?, 0)`,
+			tokenHash,
+			codeHash,
+			email,
+			safeRedirect,
+			now,
+			now + MAGIC_LINK_TTL_MS,
+		);
 
-				const magicToken = randomUrlToken(32);
-				const code = randomSixDigitCode();
-				const tokenHash = await sha256Hex(magicToken);
-				const codeHash = await sha256Hex(`${email}:${code}`);
-				const safeRedirect = isSafeRedirectUri(body.redirectUri);
+		const verifyUrl = `${params.origin}/auth/verify?token=${encodeURIComponent(magicToken)}`;
+		const fromEmail = this.env.EMAIL_FROM || "login@mail.semistrict.com";
 
-				this.ctx.storage.sql.exec(
-					`INSERT INTO magic_links (token_hash, code_hash, email, redirect_uri, created_at, expires_at, attempts)
-					 VALUES (?, ?, ?, ?, ?, ?, 0)`,
+		await this.env.EMAIL.send({
+			from: { email: fromEmail, name: "OpenSpeak" },
+			to: email,
+			subject: `OpenSpeak sign-in code: ${code}`,
+			text: [
+				`Your OpenSpeak sign-in code is: ${code}`,
+				"",
+				`Or tap this magic link to sign in:`,
+				verifyUrl,
+				"",
+				"This link and code expire in 15 minutes.",
+			].join("\n"),
+			html: renderMagicLinkEmailHtml({ verifyUrl, code, email }),
+		});
+
+		return {
+			ok: true,
+			email,
+			expiresInSeconds: Math.floor(MAGIC_LINK_TTL_MS / 1000),
+		};
+	}
+
+	async verifyMagicLinkHtml(
+		token: string,
+	): Promise<{ status: number; contentType: string; body: string }> {
+		const trimmed = token.trim();
+		if (!trimmed) {
+			return { status: 400, contentType: "text/plain; charset=utf-8", body: "Missing sign-in token." };
+		}
+		const tokenHash = await sha256Hex(trimmed);
+		const now = Date.now();
+		const row = this.ctx.storage.sql
+			.exec<{
+				token_hash: string;
+				email: string;
+				redirect_uri: string | null;
+				expires_at: number;
+				consumed_at: number | null;
+			}>(
+				"SELECT token_hash, email, redirect_uri, expires_at, consumed_at FROM magic_links WHERE token_hash = ?",
+				tokenHash,
+			)
+			.toArray()[0];
+
+		if (!row || row.consumed_at !== null || row.expires_at < now) {
+			return {
+				status: 400,
+				contentType: "text/html; charset=utf-8",
+				body: "<html><body style='font-family:sans-serif;padding:32px;background:#FAF4E8;'><h2>Link expired or already used</h2><p>Please request a fresh sign-in link in OpenSpeak.</p></body></html>",
+			};
+		}
+
+		this.ctx.storage.sql.exec(
+			"UPDATE magic_links SET consumed_at = ? WHERE token_hash = ?",
+			now,
+			row.token_hash,
+		);
+
+		const session = await this.#issueSession(row.email);
+		if (!session) {
+			return {
+				status: 403,
+				contentType: "text/plain; charset=utf-8",
+				body: "This email is no longer on the invite list.",
+			};
+		}
+
+		return {
+			status: 200,
+			contentType: "text/html; charset=utf-8",
+			body: renderVerifiedHtml({
+				email: session.user.email,
+				jwt: session.token,
+				redirectUri: row.redirect_uri,
+			}),
+		};
+	}
+
+	async verifyMagicCodeOrToken(params: {
+		token?: string;
+		email?: string;
+		code?: string;
+	}): Promise<AuthRpcResult<{ token: string; user: AuthUser }>> {
+		const now = Date.now();
+
+		if (params.token) {
+			const tokenHash = await sha256Hex(params.token.trim());
+			const row = this.ctx.storage.sql
+				.exec<{
+					token_hash: string;
+					email: string;
+					expires_at: number;
+					consumed_at: number | null;
+				}>(
+					"SELECT token_hash, email, expires_at, consumed_at FROM magic_links WHERE token_hash = ?",
 					tokenHash,
-					codeHash,
-					email,
-					safeRedirect,
-					now,
-					now + MAGIC_LINK_TTL_MS,
-				);
+				)
+				.toArray()[0];
 
-				const verifyUrl = `${url.origin}/auth/verify?token=${encodeURIComponent(magicToken)}`;
-				const fromEmail = this.env.EMAIL_FROM || "login@mail.semistrict.com";
-
-				await this.env.EMAIL.send({
-					from: { email: fromEmail, name: "OpenSpeak" },
-					to: email,
-					subject: `OpenSpeak sign-in code: ${code}`,
-					text: [
-						`Your OpenSpeak sign-in code is: ${code}`,
-						"",
-						`Or tap this magic link to sign in:`,
-						verifyUrl,
-						"",
-						"This link and code expire in 15 minutes.",
-					].join("\n"),
-					html: renderMagicLinkEmailHtml({ verifyUrl, code, email }),
-				});
-
-				return jsonResponse({
-					ok: true,
-					email,
-					expiresInSeconds: Math.floor(MAGIC_LINK_TTL_MS / 1000),
-				});
+			if (!row || row.consumed_at !== null || row.expires_at < now) {
+				return { ok: false, status: 401, error: "Sign-in link is invalid or expired." };
 			}
+			this.ctx.storage.sql.exec(
+				"UPDATE magic_links SET consumed_at = ? WHERE token_hash = ?",
+				now,
+				row.token_hash,
+			);
+			const session = await this.#issueSession(row.email);
+			if (!session) {
+				return { ok: false, status: 403, error: "This email is no longer on the invite list." };
+			}
+			return { ok: true, token: session.token, user: session.user };
+		}
 
-			// Verify magic link clicked in a browser
-			if (request.method === "GET" && url.pathname === "/auth/verify") {
-				const token = url.searchParams.get("token")?.trim() ?? "";
-				if (!token) {
-					return new Response("Missing sign-in token.", { status: 400 });
-				}
-				const tokenHash = await sha256Hex(token);
-				const now = Date.now();
-				const row = this.ctx.storage.sql
-					.exec<{
-						token_hash: string;
-						email: string;
-						redirect_uri: string | null;
-						expires_at: number;
-						consumed_at: number | null;
-					}>(
-						"SELECT token_hash, email, redirect_uri, expires_at, consumed_at FROM magic_links WHERE token_hash = ?",
-						tokenHash,
-					)
-					.toArray()[0];
+		const email = normalizeEmail(params.email ?? "");
+		const code = (params.code ?? "").replace(/\s+/g, "");
+		if (!isValidEmail(email) || !/^\d{6}$/.test(code)) {
+			return { ok: false, status: 400, error: "Provide a valid email and 6-digit code." };
+		}
 
-				if (!row || row.consumed_at !== null || row.expires_at < now) {
-					return new Response(
-						"<html><body style='font-family:sans-serif;padding:32px;background:#FAF4E8;'><h2>Link expired or already used</h2><p>Please request a fresh sign-in link in OpenSpeak.</p></body></html>",
-						{ status: 400, headers: { "Content-Type": "text/html; charset=utf-8" } },
-					);
-				}
+		const rows = this.ctx.storage.sql
+			.exec<{
+				token_hash: string;
+				code_hash: string;
+				expires_at: number;
+				consumed_at: number | null;
+				attempts: number;
+			}>(
+				`SELECT token_hash, code_hash, expires_at, consumed_at, attempts
+				 FROM magic_links
+				 WHERE email = ? AND consumed_at IS NULL AND expires_at >= ?
+				 ORDER BY created_at DESC
+				 LIMIT 3`,
+				email,
+				now,
+			)
+			.toArray();
 
+		if (rows.length === 0) {
+			return {
+				ok: false,
+				status: 401,
+				error: "Code expired or not found. Request a new sign-in email.",
+			};
+		}
+
+		const candidateHash = await sha256Hex(`${email}:${code}`);
+		for (const row of rows) {
+			if (row.attempts >= MAX_CODE_ATTEMPTS) {
+				continue;
+			}
+			this.ctx.storage.sql.exec(
+				"UPDATE magic_links SET attempts = attempts + 1 WHERE token_hash = ?",
+				row.token_hash,
+			);
+			if (constantTimeEqual(candidateHash, row.code_hash)) {
 				this.ctx.storage.sql.exec(
 					"UPDATE magic_links SET consumed_at = ? WHERE token_hash = ?",
 					now,
 					row.token_hash,
 				);
-
-				const session = await this.#issueSession(row.email);
+				const session = await this.#issueSession(email);
 				if (!session) {
-					return new Response("This email is no longer on the invite list.", { status: 403 });
+					return { ok: false, status: 403, error: "This email is no longer on the invite list." };
 				}
-
-				return new Response(
-					renderVerifiedHtml({
-						email: session.user.email,
-						jwt: session.token,
-						redirectUri: row.redirect_uri,
-					}),
-					{
-						status: 200,
-						headers: { "Content-Type": "text/html; charset=utf-8" },
-					},
-				);
+				return { ok: true, token: session.token, user: session.user };
 			}
-
-			// Verify magic token OR 6-digit code from the Mac / iPhone app
-			if (request.method === "POST" && url.pathname === "/auth/verify") {
-				const body = (await request.json().catch(() => ({}))) as {
-					token?: string;
-					email?: string;
-					code?: string;
-				};
-				const now = Date.now();
-
-				if (body.token) {
-					const tokenHash = await sha256Hex(body.token.trim());
-					const row = this.ctx.storage.sql
-						.exec<{
-							token_hash: string;
-							email: string;
-							expires_at: number;
-							consumed_at: number | null;
-						}>(
-							"SELECT token_hash, email, expires_at, consumed_at FROM magic_links WHERE token_hash = ?",
-							tokenHash,
-						)
-						.toArray()[0];
-
-					if (!row || row.consumed_at !== null || row.expires_at < now) {
-						return errorResponse("Sign-in link is invalid or expired.", 401);
-					}
-					this.ctx.storage.sql.exec(
-						"UPDATE magic_links SET consumed_at = ? WHERE token_hash = ?",
-						now,
-						row.token_hash,
-					);
-					const session = await this.#issueSession(row.email);
-					if (!session) {
-						return errorResponse("This email is no longer on the invite list.", 403);
-					}
-					return jsonResponse({ ok: true, token: session.token, user: session.user });
-				}
-
-				const email = normalizeEmail(body.email ?? "");
-				const code = (body.code ?? "").replace(/\s+/g, "");
-				if (!isValidEmail(email) || !/^\d{6}$/.test(code)) {
-					return errorResponse("Provide a valid email and 6-digit code.", 400);
-				}
-
-				const rows = this.ctx.storage.sql
-					.exec<{
-						token_hash: string;
-						code_hash: string;
-						expires_at: number;
-						consumed_at: number | null;
-						attempts: number;
-					}>(
-						`SELECT token_hash, code_hash, expires_at, consumed_at, attempts
-						 FROM magic_links
-						 WHERE email = ? AND consumed_at IS NULL AND expires_at >= ?
-						 ORDER BY created_at DESC
-						 LIMIT 3`,
-						email,
-						now,
-					)
-					.toArray();
-
-				if (rows.length === 0) {
-					return errorResponse("Code expired or not found. Request a new sign-in email.", 401);
-				}
-
-				const candidateHash = await sha256Hex(`${email}:${code}`);
-				for (const row of rows) {
-					if (row.attempts >= MAX_CODE_ATTEMPTS) {
-						continue;
-					}
-					this.ctx.storage.sql.exec(
-						"UPDATE magic_links SET attempts = attempts + 1 WHERE token_hash = ?",
-						row.token_hash,
-					);
-					if (constantTimeEqual(candidateHash, row.code_hash)) {
-						this.ctx.storage.sql.exec(
-							"UPDATE magic_links SET consumed_at = ? WHERE token_hash = ?",
-							now,
-							row.token_hash,
-						);
-						const session = await this.#issueSession(email);
-						if (!session) {
-							return errorResponse("This email is no longer on the invite list.", 403);
-						}
-						return jsonResponse({ ok: true, token: session.token, user: session.user });
-					}
-				}
-
-				return errorResponse("Incorrect code. Please check your email and try again.", 401);
-			}
-
-			// Admin invite management (caller claims verified by Worker entrypoint and forwarded via header)
-			if (url.pathname === "/admin/invites") {
-				const callerHeader = request.headers.get("x-openspeak-auth-claims");
-				if (!callerHeader) {
-					return errorResponse("Unauthorized", 401);
-				}
-				const claims = JSON.parse(callerHeader) as AuthJwtClaims;
-				if (claims.role !== "admin") {
-					return errorResponse("Admin access required.", 403);
-				}
-
-				if (request.method === "GET") {
-					const invites = this.ctx.storage.sql
-						.exec<{ email: string; role: string; invited_by: string | null; created_at: number }>(
-							"SELECT email, role, invited_by, created_at FROM invites ORDER BY created_at ASC",
-						)
-						.toArray();
-					return jsonResponse({ invites });
-				}
-
-				if (request.method === "POST") {
-					const body = (await request.json().catch(() => ({}))) as {
-						email?: string;
-						role?: string;
-					};
-					const email = normalizeEmail(body.email ?? "");
-					if (!isValidEmail(email)) {
-						return errorResponse("Invalid email address.", 400);
-					}
-					const role = body.role === "admin" ? "admin" : "member";
-					this.ctx.storage.sql.exec(
-						`INSERT INTO invites (email, role, invited_by, created_at)
-						 VALUES (?, ?, ?, ?)
-						 ON CONFLICT(email) DO UPDATE SET role = excluded.role`,
-						email,
-						role,
-						claims.email,
-						Date.now(),
-					);
-					return jsonResponse({ ok: true, email, role });
-				}
-
-				if (request.method === "DELETE") {
-					const body = (await request.json().catch(() => ({}))) as { email?: string };
-					const email = normalizeEmail(body.email ?? "");
-					if (!isValidEmail(email)) {
-						return errorResponse("Invalid email address.", 400);
-					}
-					const admins = this.ctx.storage.sql
-						.exec<{ email: string }>("SELECT email FROM invites WHERE role = 'admin'")
-						.toArray();
-					if (admins.length <= 1 && admins[0]?.email === email) {
-						return errorResponse("Cannot remove the last admin from the invite list.", 400);
-					}
-					this.ctx.storage.sql.exec("DELETE FROM invites WHERE email = ?", email);
-					return jsonResponse({ ok: true, removed: email });
-				}
-			}
-
-			return errorResponse("Not found.", 404);
-		} catch (error) {
-			const message = error instanceof Error ? error.message : "Authentication error";
-			return errorResponse(message, 500);
 		}
+
+		return {
+			ok: false,
+			status: 401,
+			error: "Incorrect code. Please check your email and try again.",
+		};
+	}
+
+	async listInvites(claims: AuthJwtClaims): Promise<AuthRpcResult<{ invites: InviteRow[] }>> {
+		if (claims.role !== "admin") {
+			return { ok: false, status: 403, error: "Admin access required." };
+		}
+		const invites = this.ctx.storage.sql
+			.exec<InviteRow>(
+				"SELECT email, role, invited_by, created_at FROM invites ORDER BY created_at ASC",
+			)
+			.toArray();
+		return { ok: true, invites };
+	}
+
+	async addInvite(
+		claims: AuthJwtClaims,
+		params: { email: string; role?: string },
+	): Promise<AuthRpcResult<{ email: string; role: "admin" | "member" }>> {
+		if (claims.role !== "admin") {
+			return { ok: false, status: 403, error: "Admin access required." };
+		}
+		const email = normalizeEmail(params.email ?? "");
+		if (!isValidEmail(email)) {
+			return { ok: false, status: 400, error: "Invalid email address." };
+		}
+		const role = params.role === "admin" ? "admin" : "member";
+		this.ctx.storage.sql.exec(
+			`INSERT INTO invites (email, role, invited_by, created_at)
+			 VALUES (?, ?, ?, ?)
+			 ON CONFLICT(email) DO UPDATE SET role = excluded.role`,
+			email,
+			role,
+			claims.email,
+			Date.now(),
+		);
+		return { ok: true, email, role };
+	}
+
+	async removeInvite(
+		claims: AuthJwtClaims,
+		rawEmail: string,
+	): Promise<AuthRpcResult<{ removed: string }>> {
+		if (claims.role !== "admin") {
+			return { ok: false, status: 403, error: "Admin access required." };
+		}
+		const email = normalizeEmail(rawEmail ?? "");
+		if (!isValidEmail(email)) {
+			return { ok: false, status: 400, error: "Invalid email address." };
+		}
+		const admins = this.ctx.storage.sql
+			.exec<{ email: string }>("SELECT email FROM invites WHERE role = 'admin'")
+			.toArray();
+		if (admins.length <= 1 && admins[0]?.email === email) {
+			return {
+				ok: false,
+				status: 400,
+				error: "Cannot remove the last admin from the invite list.",
+			};
+		}
+		this.ctx.storage.sql.exec("DELETE FROM invites WHERE email = ?", email);
+		return { ok: true, removed: email };
 	}
 }

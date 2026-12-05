@@ -1,5 +1,6 @@
 import { SELF } from "cloudflare:test";
-import { expect, it } from "vite-plus/test";
+import { newHttpBatchRpcSession } from "capnweb";
+import { expect, it, vi } from "vite-plus/test";
 import { signJwt } from "../src/auth/crypto.ts";
 import type { OpenSpeakState } from "../src/types.ts";
 
@@ -47,6 +48,18 @@ it("exposes public /health and blocks unauthenticated API requests with 401", as
 
 	const invitesRes = await SELF.fetch("https://example.com/admin/invites");
 	expect(invitesRes.status).toBe(401);
+
+	const mapPhrasesRes = await SELF.fetch("https://example.com/map-phrases", { method: "POST" });
+	expect(mapPhrasesRes.status).toBe(401);
+
+	const designSceneRes = await SELF.fetch("https://example.com/design-scene", { method: "POST" });
+	expect(designSceneRes.status).toBe(401);
+
+	const profileRes = await SELF.fetch("https://example.com/profile", { method: "POST" });
+	expect(profileRes.status).toBe(401);
+
+	const srsDueRes = await SELF.fetch("https://example.com/srs/due");
+	expect(srsDueRes.status).toBe(401);
 });
 
 it("enforces invite-only magic-link requests via Cloudflare Email Sending", async () => {
@@ -373,4 +386,71 @@ it("persists learner profile, proficiency seed, stealth FSRS-5 production credit
 	expect(hardCleared.profile?.interests).toEqual([]);
 	expect(Object.keys(hardCleared.proficiencyByLanguage ?? {})).toHaveLength(0);
 	expect(hardCleared.lexicalItems ?? []).toHaveLength(0);
+});
+
+it("supports Cap'n Web RPC (/rpc) pipelining directly into per-user SQLite Durable Objects via Workers RPC", async () => {
+	const token = await signJwt(
+		{
+			sub: "usr_capnweb_test",
+			email: "ramon@echophase.com",
+			role: "admin",
+			provider: "bouncer",
+		},
+		TEST_JWT_SECRET,
+	);
+
+	interface TestUserSessionRpc {
+		getCurrentUser(): Promise<{ id: string; email: string; role: "admin" | "member" }>;
+		updateMeta(patch: {
+			learningLanguage?: string | null;
+			activeVoice?: string | null;
+		}): Promise<{ ok: true; state: OpenSpeakState; pedagogyVersion: number }>;
+		upsertMessage(msg: {
+			id: string;
+			role: "user" | "assistant";
+			text: string;
+			timestamp: number;
+		}): Promise<{ ok: true; id: string; pedagogyVersion: number }>;
+		getState(): Promise<OpenSpeakState>;
+	}
+	interface TestRootRpc {
+		authenticate(token: string, apiKey?: string): TestUserSessionRpc;
+	}
+
+	const originalFetch = globalThis.fetch;
+	vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+		SELF.fetch(input, init),
+	);
+	try {
+		// Pipelined authenticate + updateMeta + upsertMessage + getState in a single Cap'n Web batch!
+		const api = newHttpBatchRpcSession<TestRootRpc>("https://example.com/rpc");
+		const session = api.authenticate(token);
+		const userPromise = session.getCurrentUser();
+		const metaPromise = session.updateMeta({ learningLanguage: "Spanish", activeVoice: "marin" });
+		const msgPromise = session.upsertMessage({
+			id: "rpc-msg-1",
+			role: "assistant",
+			text: "¡Hola! ¿Cómo estás hoy?",
+			timestamp: 1_700_000_000_000,
+		});
+		const [user, metaRes, msgRes] = await Promise.all([userPromise, metaPromise, msgPromise]);
+		expect(user.id).toBe("usr_capnweb_test");
+		expect(user.role).toBe("admin");
+		expect(metaRes.ok).toBe(true);
+		expect(msgRes.ok).toBe(true);
+
+		// Second batch verifies durability in per-user SQLite DO
+		const api2 = newHttpBatchRpcSession<TestRootRpc>("https://example.com/rpc");
+		const state = await api2.authenticate(token).getState();
+		expect(state.sessionId).toBe("usr_capnweb_test");
+		expect(state.learningLanguage).toBe("Spanish");
+		expect(state.messages).toHaveLength(1);
+		expect(state.messages[0]?.text).toBe("¡Hola! ¿Cómo estás hoy?");
+
+		// Reject invalid token
+		const api3 = newHttpBatchRpcSession<TestRootRpc>("https://example.com/rpc");
+		await expect(api3.authenticate("not-a-valid-jwt").getState()).rejects.toThrow();
+	} finally {
+		vi.stubGlobal("fetch", originalFetch);
+	}
 });

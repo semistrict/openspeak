@@ -1,12 +1,12 @@
 import {
   buildHydrationEvents,
   buildInstructions,
-  buildServerHeaders,
   buildSessionUpdateEvent,
-  getServerAuthToken,
+  createRealtimeSessionOnDO,
   parseRealtimeEvent,
   parseToolCallEvent,
   resolveVoiceForLanguage,
+  transcribeAudioOnDO,
   type ChatMessage,
   type ConnectionState,
   type ConversationMemory,
@@ -70,12 +70,13 @@ async function mintEphemeralSecret(
 ): Promise<{ token: string; resolvedVoice: string }> {
   const serverUrl = config.tokenServerUrl.trim().replace(/\/+$/, '');
   if (serverUrl.length > 0) {
-    const endpoint = `${serverUrl}/session`;
-    log('SESSION', `Requesting ephemeral secret from DO ${endpoint} (model=${config.realtimeModel}, voice=${preferredVoice})`);
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: buildServerHeaders(apiKey),
-      body: JSON.stringify({
+    log(
+      'SESSION',
+      `Requesting ephemeral secret via Cap'n Web /rpc (model=${config.realtimeModel}, voice=${preferredVoice})`,
+    );
+    const data = await createRealtimeSessionOnDO(
+      config,
+      {
         model: config.realtimeModel,
         voice: preferredVoice,
         instructions: buildInstructions(
@@ -84,19 +85,14 @@ async function mintEphemeralSecret(
           context.scene,
           context.pedagogy,
         ),
-      }),
-    });
-    if (!res.ok) {
-      const body = await res.text();
-      log('SESSION:ERR', `HTTP ${res.status}: ${body.slice(0, 300)}`);
-      throw new Error(`Server error (${res.status}): ${body || res.statusText}`);
-    }
-    const data = (await res.json()) as ClientSecretResponse;
+      },
+      apiKey,
+    );
     const token = data.value ?? data.client_secret?.value;
     if (!token) {
       throw new Error('Server did not return an ephemeral Realtime secret.');
     }
-    log('SESSION', `Ephemeral secret minted cleanly (voice=${preferredVoice})`);
+    log('SESSION', `Ephemeral secret minted cleanly via Cap'n Web (voice=${preferredVoice})`);
     return { token, resolvedVoice: preferredVoice };
   }
 
@@ -578,6 +574,29 @@ export class DesktopRealtimeClient {
     this.sendEvent({ type: 'response.create' });
   }
 
+  sendWelcomeGreetingCue(language: string, cefr: string): void {
+    const levelHint =
+      cefr === 'A0' || cefr === 'A1'
+        ? 'Keep it super short, slow, warm, and beginner-friendly (1-2 tiny simple sentences) so a total beginner can understand right away.'
+        : cefr === 'B2' || cefr === 'C1' || cefr === 'C2'
+          ? 'Speak naturally at conversational speed with a warm, engaging opening question.'
+          : 'Keep it friendly, clear, and easy to answer (1-2 short everyday sentences).';
+    this.sendEvent({
+      type: 'conversation.item.create',
+      item: {
+        type: 'message',
+        role: 'user',
+        content: [
+          {
+            type: 'input_text',
+            text: `[Onboarding: The learner just chose ${language} (level ${cefr}). Greet them warmly ONLY in ${language} and ask a light, fun first question to kick off the chat. ${levelHint}]`,
+          },
+        ],
+      },
+    });
+    this.sendEvent({ type: 'response.create' });
+  }
+
   sendTextMessage(text: string): void {
     const clean = text.trim();
     if (!clean) {
@@ -816,37 +835,42 @@ export class DesktopAmbientListener {
     }
     try {
       const ext = blob.type.includes('mp4') ? 'm4a' : 'webm';
-      const fd = new FormData();
-      fd.append('file', blob, `ambient.${ext}`);
-      fd.append('model', config.transcriptionModel);
-
       const serverUrl = config.tokenServerUrl.trim().replace(/\/+$/, '');
-      const endpoint =
-        serverUrl.length > 0
-          ? `${serverUrl}/transcribe`
-          : `${config.apiBaseUrl}/audio/transcriptions`;
-
-      const headers: Record<string, string> = {};
+      let text = '';
       if (serverUrl.length > 0) {
-        const authToken = getServerAuthToken();
-        if (authToken) {
-          headers.Authorization = `Bearer ${authToken}`;
-        }
+        const audioBytes = new Uint8Array(await blob.arrayBuffer());
+        const data = await transcribeAudioOnDO(
+          config,
+          {
+            audioBytes,
+            mimeType: blob.type || 'audio/webm',
+            fileName: `ambient.${ext}`,
+            model: config.transcriptionModel,
+          },
+          apiKey,
+        );
+        text = data.text?.trim() ?? '';
+      } else {
+        const fd = new FormData();
+        fd.append('file', blob, `ambient.${ext}`);
+        fd.append('model', config.transcriptionModel);
+        const headers: Record<string, string> = {};
         if (apiKey.trim()) {
-          headers['X-OpenAI-Api-Key'] = apiKey.trim();
+          headers.Authorization = `Bearer ${apiKey.trim()}`;
         }
-      } else if (apiKey.trim()) {
-        headers.Authorization = `Bearer ${apiKey.trim()}`;
+        const res = await fetch(`${config.apiBaseUrl}/audio/transcriptions`, {
+          method: 'POST',
+          headers,
+          body: fd,
+        });
+        if (!res.ok) {
+          const errBody = await res.text();
+          log('AMBIENT:ERR', `Transcribe HTTP ${res.status}: ${errBody.slice(0, 200)}`);
+          return;
+        }
+        const data = (await res.json()) as { text?: string };
+        text = data.text?.trim() ?? '';
       }
-
-      const res = await fetch(endpoint, { method: 'POST', headers, body: fd });
-      if (!res.ok) {
-        const errBody = await res.text();
-        log('AMBIENT:ERR', `Transcribe HTTP ${res.status}: ${errBody.slice(0, 200)}`);
-        return;
-      }
-      const data = (await res.json()) as { text?: string };
-      const text = data.text?.trim() ?? '';
       if (text.length > 1) {
         log('AMBIENT', `Heard (${blob.size}B): ${text}`);
         this.callbacks.onTranscript(text);

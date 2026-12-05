@@ -1,5 +1,5 @@
 import type { ModelEnvConfig } from '../config/env';
-import { buildServerHeaders } from '../sync/doClient';
+import { mapPhrasesOnDO } from '../sync/doClient';
 import type { PhraseSegment } from '../types';
 
 export const PHRASE_MAPPING_JSON_SCHEMA = {
@@ -155,23 +155,17 @@ export async function mapMessagePhrases(
   let parsed: RawPhraseMappingResponse;
 
   if (serverUrl.length > 0) {
-    const endpoint = serverUrl.endsWith('/') ? `${serverUrl}map-phrases` : `${serverUrl}/map-phrases`;
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: buildServerHeaders(apiKey),
-      body: JSON.stringify({
+    parsed = (await mapPhrasesOnDO(
+      config,
+      {
         model,
         systemPrompt,
         userPrompt,
-        schema: PHRASE_MAPPING_JSON_SCHEMA,
+        schema: PHRASE_MAPPING_JSON_SCHEMA as unknown as Record<string, unknown>,
         ...(messageId ? { messageId } : {}),
-      }),
-    });
-    if (!res.ok) {
-      const body = await res.text();
-      throw new Error(`Phrase mapper server error (${res.status}): ${body || res.statusText}`);
-    }
-    parsed = (await res.json()) as RawPhraseMappingResponse;
+      },
+      apiKey,
+    )) as RawPhraseMappingResponse;
   } else {
     const trimmedKey = apiKey.trim();
     if (!trimmedKey) {
