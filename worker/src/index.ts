@@ -1,5 +1,5 @@
 import { DurableObject, env } from "cloudflare:workers";
-import { BouncerClient, DEFAULT_BOUNCER_ISSUER } from "@bouncer/client";
+import { WELL_KNOWN_BOUNCER_PATH } from "@bouncer/client";
 import { newWorkersRpcResponse, RpcTarget } from "capnweb";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -16,6 +16,9 @@ import {
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { AuthDO, type InviteRow } from "./auth/AuthDO.ts";
 import {
+	bouncerIssuer,
+	createBouncerClient,
+	isBouncerWaitlistEnabled,
 	mintBouncerSession,
 	signPkceCookie,
 	toDeviceLoginStart,
@@ -1836,8 +1839,8 @@ export default {
 				authRequired: true,
 				authMode: "bouncer",
 				authModes: ["bouncer", "magic-link"],
-				bouncerIssuer: env.BOUNCER_ISSUER || DEFAULT_BOUNCER_ISSUER,
-				inviteOnly: String(env.BOUNCER_WAITLIST || "") === "true",
+				bouncerIssuer: bouncerIssuer(env),
+				inviteOnly: isBouncerWaitlistEnabled(env),
 				emailFrom: env.EMAIL_FROM || "login@mail.semistrict.com",
 				hasServerApiKey: Boolean(env.OPENAI_API_KEY),
 				models: {
@@ -1853,34 +1856,23 @@ export default {
 
 		const authStub = env.AUTH_DO.getByName("global") as unknown as DurableObjectStub<AuthDO>;
 
-		const createBouncerClient = (): BouncerClient =>
-			new BouncerClient({
-				issuer: env.BOUNCER_ISSUER || DEFAULT_BOUNCER_ISSUER,
-				origin: url.origin,
-				redirectUri: `${url.origin}/auth/bouncer/callback`,
-				waitlist: String(env.BOUNCER_WAITLIST || "") === "true",
-				admins: (env.ALLOWED_EMAILS || "")
-					.split(/[\s,;]+/)
-					.map((s) => s.trim().toLowerCase())
-					.filter(Boolean),
-				requestUsername: true,
-				...(env.BOUNCER_ORIGIN_SEED ? { originKey: { seed: env.BOUNCER_ORIGIN_SEED } } : {}),
-			});
-
-		// Public origin document: Bouncer reads this origin's ML-DSA-65 public key(s) and its
-		// non-sensitive role/org policy from here. Must stay unauthenticated and redirect-free.
-		if (request.method === "GET" && url.pathname === "/.well-known/bouncer.json") {
-			if (!env.BOUNCER_ORIGIN_SEED) {
-				return jsonResponse({ error: "BOUNCER_ORIGIN_SEED is not configured." }, 503);
+		// Public origin document: OpenSpeak's ML-DSA-65 public key and its policy sealed to
+		// Bouncer. Bouncer reads it unauthenticated and without following redirects.
+		if (url.pathname === WELL_KNOWN_BOUNCER_PATH) {
+			try {
+				const wellKnown = await createBouncerClient(env, url.origin).handleWellKnownRequest(
+					request,
+				);
+				if (wellKnown) {
+					return wellKnown;
+				}
+			} catch (err) {
+				console.error("Could not build /.well-known/bouncer.json", err);
+				return errorResponse(
+					err instanceof Error ? err.message : "Could not build bouncer.json.",
+					500,
+				);
 			}
-			const doc = await createBouncerClient().getWellKnownBouncerJson();
-			return new Response(JSON.stringify(doc), {
-				status: 200,
-				headers: {
-					"Content-Type": "application/json",
-					"Cache-Control": "public, max-age=300",
-				},
-			});
 		}
 
 		// Public Bouncer OIDC Web PKCE Redirect Flow
@@ -1890,7 +1882,7 @@ export default {
 				return errorResponse("Server auth is not configured (JWT_SECRET missing).", 500);
 			}
 			try {
-				const started = await createBouncerClient().createAuthorizationUrl();
+				const started = await createBouncerClient(env, url.origin).createAuthorizationUrl();
 				const cookieVal = await signPkceCookie(
 					{
 						state: started.state,
@@ -1953,7 +1945,7 @@ export default {
 				return redirectWithError("Sign-in session expired or state mismatch. Please try again.");
 			}
 			try {
-				const auth = await createBouncerClient().exchangeCode({
+				const auth = await createBouncerClient(env, url.origin).exchangeCode({
 					code,
 					codeVerifier: pkce.codeVerifier,
 				});
@@ -1977,7 +1969,9 @@ export default {
 		if (request.method === "POST" && url.pathname === "/auth/bouncer/device/start") {
 			try {
 				// OpenSpeak mints its own session JWT and never uses Bouncer refresh tokens.
-				const started = await createBouncerClient().startDeviceLogin({ offlineAccess: false });
+				const started = await createBouncerClient(env, url.origin).startDeviceLogin({
+					offlineAccess: false,
+				});
 				return jsonResponse({ ok: true, ...toDeviceLoginStart(started) });
 			} catch (err) {
 				return errorResponse(
@@ -1998,7 +1992,7 @@ export default {
 				return errorResponse("deviceCode is required.", 400);
 			}
 			try {
-				const poll = await createBouncerClient().pollDeviceLoginOnce({ deviceCode });
+				const poll = await createBouncerClient(env, url.origin).pollDeviceLoginOnce({ deviceCode });
 				if (poll.status === "pending") {
 					return jsonResponse({ ok: true, status: "pending", interval: poll.intervalSec });
 				}

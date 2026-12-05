@@ -13,8 +13,8 @@ importers:
   .:
     dependencies:
       '@bouncer/client':
-        specifier: ^0.4.0
-        version: 0.4.0
+        specifier: file:/Users/ramon/.cache/bouncer-sdk/bouncer-client-0.5.0-2d057e0.tgz
+        version: file:../../../../../.cache/bouncer-sdk/bouncer-client-0.5.0-2d057e0.tgz
       '@earendil-works/chord':
         specifier: ^1.7.0
         version: 1.7.0(esbuild@0.28.2)(ws@8.23.1)
@@ -159,8 +159,9 @@ packages:
   '@blazediff/core@1.10.0':
     resolution: {integrity: sha512-AOQff0zgR7cGsZL+4E7hVkmujoPUpm0J9xzWGWZj5wCjd3gmxESXAPfKyuzs93VdpQNFhHlBhfOjrcZ+XTERtQ==}
 
-  '@bouncer/client@0.4.0':
-    resolution: {integrity: sha512-FzYylfE+vOSdLiTY0dsyC8F5kvVg5yLYjEXdXFOr6LudPiaOeK5crdJ83+CMj+eMvG9s6L3egdNA0J0HvIPtPA==}
+  '@bouncer/client@file:../../../../../.cache/bouncer-sdk/bouncer-client-0.5.0-2d057e0.tgz':
+    resolution: {integrity: sha512-jgsPqGnNWEfUc5eGjQHx+vjrI/pZVQ32ISS5gYwpEJWEq8pVCRADL/K6Zzb0U+FUBfBiU8kPi81Ul8R0iyKDcw==, tarball: file:../../../../../.cache/bouncer-sdk/bouncer-client-0.5.0-2d057e0.tgz}
+    version: 0.5.0
 
   '@cloudflare/build-output-utils@1.0.0-rc.6':
     resolution: {integrity: sha512-76HLkywpc/bIuWhY8nmNzy1pcLHCeK3p8SC6wdAtB1MYcbJK9fp+E2O+vwh4TcqWUJZJ9mNnMOxulF1zbHL5LA==}
@@ -2231,7 +2232,7 @@ snapshots:
 
   '@blazediff/core@1.10.0': {}
 
-  '@bouncer/client@0.4.0':
+  '@bouncer/client@file:../../../../../.cache/bouncer-sdk/bouncer-client-0.5.0-2d057e0.tgz':
     dependencies:
       '@noble/post-quantum': 0.7.1
 
