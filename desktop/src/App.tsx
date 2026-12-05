@@ -143,7 +143,9 @@ export function App() {
       endPttTurn: () => rt.stopPushToTalk(),
       updateInstructions: (lang, memory, scene, pedagogy) =>
         rt.updateInstructions(lang, memory, scene, pedagogy),
-      sendToolOutput: (callId, output) => rt.sendToolOutput(callId, output),
+      sendToolOutput: (callId, output, triggerResponse) =>
+        rt.sendToolOutput(callId, output, triggerResponse),
+      requestResponse: () => rt.sendEvent({ type: 'response.create' }),
       sendSceneItemTapCue: item => rt.sendSceneTapCue(item),
       sendBriefingDiscussionCue: briefing => rt.sendBriefingDiscussionCue(briefing),
       sendWelcomeGreetingCue: (lang, cefr) => rt.sendWelcomeGreetingCue(lang, cefr),

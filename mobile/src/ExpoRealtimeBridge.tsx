@@ -64,6 +64,7 @@ export interface ExpoRealtimeHandle {
   setMuted(muted: boolean): void;
   sendTextMessage(text: string): void;
   sendToolOutput(callId: string, output: Record<string, unknown>, triggerResponse?: boolean): void;
+  requestResponse(): void;
   notifySceneItemTapped(item: SceneItem): void;
   sendBriefingDiscussionCue(briefing: ListeningBriefing): void;
   sendWelcomeGreetingCue(language: string, cefr: CefrLevel): void;
@@ -883,6 +884,10 @@ export const ExpoRealtimeBridge = forwardRef<ExpoRealtimeHandle, ExpoRealtimeBri
         if (triggerResponse) {
           dispatchToWebView({ type: 'send', payload: { type: 'response.create' } });
         }
+      },
+
+      requestResponse() {
+        dispatchToWebView({ type: 'send', payload: { type: 'response.create' } });
       },
 
       notifySceneItemTapped(item) {

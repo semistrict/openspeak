@@ -126,7 +126,9 @@ function OpenSpeakMobileApp() {
       endPttTurn: () => bridgeRef.current?.stopPushToTalk(),
       updateInstructions: (lang, memory, scene, pedagogy) =>
         bridgeRef.current?.updateInstructions(lang, memory, scene, pedagogy),
-      sendToolOutput: (callId, output) => bridgeRef.current?.sendToolOutput(callId, output),
+      sendToolOutput: (callId, output, triggerResponse) =>
+        bridgeRef.current?.sendToolOutput(callId, output, triggerResponse),
+      requestResponse: () => bridgeRef.current?.requestResponse(),
       sendSceneItemTapCue: item => bridgeRef.current?.notifySceneItemTapped(item),
       sendBriefingDiscussionCue: briefing =>
         bridgeRef.current?.sendBriefingDiscussionCue(briefing),

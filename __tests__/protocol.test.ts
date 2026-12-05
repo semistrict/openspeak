@@ -1,4 +1,8 @@
-import { resolveActiveBriefingSegmentIndex } from '@openspeak/core';
+import {
+  OpenSpeakController,
+  resolveActiveBriefingSegmentIndex,
+  type VoiceTransportAdapter,
+} from '@openspeak/core';
 import { normalizePhraseMapping } from '../src/agents/phraseMapper';
 import {
   buildSceneDesignerPrompts,
@@ -1049,5 +1053,62 @@ describe('Dynamic pedagogical instructions, new Realtime tools & CEFR-scaled VAD
     expect(resolveActiveBriefingSegmentIndex(segments, 11350, 18000, 18000, true)).toBe(2);
     // At/past end -> stays on last segment
     expect(resolveActiveBriefingSegmentIndex(segments, 18500, 18000, 18000, true)).toBe(2);
+  });
+
+  it('prevents duplicate tutor responses when silent tools fire during a spoken turn', () => {
+    const toolOutputs: Array<{ callId: string; trigger?: boolean }> = [];
+    let responseRequests = 0;
+
+    const controller = new OpenSpeakController({
+      getEnv: async () => ({}),
+      getSecret: async () => '',
+      setSecret: async () => {},
+      log: () => {},
+    });
+
+    const mockTransport: VoiceTransportAdapter = {
+      connect: async () => null,
+      disconnect: () => {},
+      setMuted: () => {},
+      updateInstructions: () => {},
+      sendToolOutput: (callId, _output, triggerResponse) => {
+        toolOutputs.push({ callId, trigger: triggerResponse });
+      },
+      requestResponse: () => {
+        responseRequests += 1;
+      },
+      sendSceneItemTapCue: () => {},
+      sendBriefingDiscussionCue: () => {},
+    };
+
+    controller.attachAdapters(mockTransport);
+
+    // Case 1: Model speaks AND emits update_learner_profile in the same turn -> 0 extra response.create
+    controller.handleServerEvent({ type: 'response.created' });
+    controller.handleServerEvent({
+      type: 'response.output_audio_transcript.delta',
+      item_id: 'a-1',
+      delta: 'Super !',
+    });
+    controller.handleToolCall({
+      callId: 'call_spoken_1',
+      name: 'update_learner_profile',
+      args: { addInterests: ['New York food'] },
+    });
+    controller.handleServerEvent({ type: 'response.done' });
+
+    expect(toolOutputs).toEqual([{ callId: 'call_spoken_1', trigger: false }]);
+    expect(responseRequests).toBe(0);
+
+    // Case 2: Tool-only turn with NO speech -> exactly 1 response.create after response.done
+    controller.handleServerEvent({ type: 'response.created' });
+    controller.handleToolCall({
+      callId: 'call_silent_2',
+      name: 'update_learner_profile',
+      args: { occupation: 'Engineer' },
+    });
+    expect(responseRequests).toBe(0);
+    controller.handleServerEvent({ type: 'response.done' });
+    expect(responseRequests).toBe(1);
   });
 });

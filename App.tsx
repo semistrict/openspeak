@@ -80,7 +80,8 @@ export default function App() {
       setMuted: muted => rt.setMuted(muted),
       updateInstructions: (lang, memory, scene, pedagogy) =>
         rt.updateInstructions(lang, memory, scene, pedagogy),
-      sendToolOutput: (callId, output) => rt.sendToolOutput(callId, output),
+      sendToolOutput: (callId, output, triggerResponse) =>
+        rt.sendToolOutput(callId, output, triggerResponse),
       sendSceneItemTapCue: item => rt.notifySceneItemTapped(item),
       sendBriefingDiscussionCue: briefing => rt.sendBriefingDiscussionCue(briefing),
       deleteConversationItem: itemId => rt.deleteItems([itemId]),

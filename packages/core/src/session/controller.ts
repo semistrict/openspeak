@@ -115,7 +115,12 @@ export interface VoiceTransportAdapter {
     scene: LearningScene | null,
     pedagogy?: PedagogyContext | null,
   ): void;
-  sendToolOutput(callId: string, output: Record<string, unknown>): void;
+  sendToolOutput(
+    callId: string,
+    output: Record<string, unknown>,
+    triggerResponse?: boolean,
+  ): void;
+  requestResponse?(): void;
   sendSceneItemTapCue(item: SceneItem, language: string): void;
   sendBriefingDiscussionCue(briefing: ListeningBriefing): void;
   sendWelcomeGreetingCue?(language: string, cefr: CefrLevel): void;
@@ -373,15 +378,15 @@ function upsertLocalLexicalItems(
  */
 function mergeRemoteWithStreaming(local: ChatState, remote: ChatState): ChatState {
   const remoteIds = new Set(remote.messages.map(m => m.id));
-  const streamingOnly = local.messages.filter(
-    m => m.status === 'streaming' && !remoteIds.has(m.id),
+  const inFlightOnly = local.messages.filter(
+    m => (m.status === 'streaming' || m.status === 'transcribing') && !remoteIds.has(m.id),
   );
-  if (streamingOnly.length === 0) {
+  if (inFlightOnly.length === 0) {
     return remote;
   }
   return {
     ...remote,
-    messages: [...remote.messages, ...streamingOnly],
+    messages: [...remote.messages, ...inFlightOnly],
   };
 }
 
@@ -399,6 +404,10 @@ export class OpenSpeakController {
   private silentAutoConnect = false;
   private pendingBriefingCue: ListeningBriefing | null = null;
   private pendingWelcomeCue: { language: string; cefr: CefrLevel } | null = null;
+  private activeResponseInFlight = false;
+  private activeResponseHasSpeech = false;
+  private deferredToolResponseMode: 'none' | 'silent' | 'announce' = 'none';
+  private handledToolCallIds = new Set<string>();
 
   private mappingInFlight = new Set<string>();
   private translatingInFlight = new Set<string>();
@@ -933,6 +942,10 @@ export class OpenSpeakController {
     } else if (nextState === 'disconnected' || nextState === 'error') {
       this.pendingBriefingCue = null;
       this.pendingWelcomeCue = null;
+      this.activeResponseInFlight = false;
+      this.activeResponseHasSpeech = false;
+      this.deferredToolResponseMode = 'none';
+      this.handledToolCallIds.clear();
       if (this.state.sessionMode === 'talk') {
         this.emit({ sessionMode: 'idle', isPttPressed: false });
       }
@@ -952,7 +965,64 @@ export class OpenSpeakController {
     this.emit({ errorMessage: message });
   }
 
+  private finishToolCall(
+    callId: string,
+    output: Record<string, unknown>,
+    mode: 'silent' | 'announce',
+  ): void {
+    const transport = this.transport;
+    if (!transport) {
+      return;
+    }
+    // Always submit tool output without immediately triggering a colliding response.create.
+    transport.sendToolOutput(callId, output, false);
+
+    if (this.activeResponseInFlight) {
+      // Wait for response.done before deciding whether a follow-up response is needed.
+      if (mode === 'announce') {
+        this.deferredToolResponseMode = 'announce';
+      } else if (this.deferredToolResponseMode === 'none') {
+        this.deferredToolResponseMode = 'silent';
+      }
+      return;
+    }
+
+    // Response already finished (e.g. async tool or tool-only turn).
+    if (mode === 'announce' || !this.activeResponseHasSpeech) {
+      transport.requestResponse?.();
+    }
+  }
+
   handleServerEvent(event: RealtimeServerEvent): void {
+    if (event.type === 'response.created') {
+      this.activeResponseInFlight = true;
+      this.activeResponseHasSpeech = false;
+      this.deferredToolResponseMode = 'none';
+    } else if (
+      event.type === 'response.output_audio.delta' ||
+      event.type === 'response.audio.delta' ||
+      event.type === 'response.output_audio_transcript.delta' ||
+      event.type === 'response.audio_transcript.delta' ||
+      event.type === 'response.output_audio_transcript.done' ||
+      event.type === 'response.audio_transcript.done' ||
+      event.type === 'response.output_text.delta' ||
+      event.type === 'response.text.delta' ||
+      event.type === 'response.output_text.done' ||
+      event.type === 'response.text.done'
+    ) {
+      this.activeResponseHasSpeech = true;
+    } else if (event.type === 'response.done') {
+      this.activeResponseInFlight = false;
+      const pendingMode = this.deferredToolResponseMode;
+      this.deferredToolResponseMode = 'none';
+      if (
+        pendingMode === 'announce' ||
+        (pendingMode === 'silent' && !this.activeResponseHasSpeech)
+      ) {
+        this.transport?.requestResponse?.();
+      }
+    }
+
     let newlyFinalized: ChatMessage[] = [];
     this.setChat(prev => {
       const prevById = new Map(prev.messages.map(m => [m.id, m]));
@@ -979,6 +1049,10 @@ export class OpenSpeakController {
     if (!transport) {
       return;
     }
+    if (this.handledToolCallIds.has(toolCall.callId)) {
+      return;
+    }
+    this.handledToolCallIds.add(toolCall.callId);
     const { config, effectiveApiKey } = this.state;
 
     if (toolCall.name === 'set_learning_language') {
@@ -996,11 +1070,15 @@ export class OpenSpeakController {
         nextChat.scene,
         this.buildPedagogyContext(nextChat, lang),
       );
-      transport.sendToolOutput(toolCall.callId, {
-        status: 'ok',
-        language: lang,
-        activeVoice: voice,
-      });
+      this.finishToolCall(
+        toolCall.callId,
+        {
+          status: 'ok',
+          language: lang,
+          activeVoice: voice,
+        },
+        'silent',
+      );
       return;
     }
 
@@ -1027,7 +1105,7 @@ export class OpenSpeakController {
           },
         };
       });
-      transport.sendToolOutput(toolCall.callId, { status: 'ok', state: nextItemState });
+      this.finishToolCall(toolCall.callId, { status: 'ok', state: nextItemState }, 'silent');
       return;
     }
 
@@ -1054,19 +1132,23 @@ export class OpenSpeakController {
             scene,
             this.buildPedagogyContext(nextChat, lang),
           );
-          transport.sendToolOutput(toolCall.callId, {
-            status: 'rendered',
-            title: scene.title,
-            items: scene.items.map(i => ({
-              id: i.id,
-              word: i.targetWord,
-              translation: i.translation,
-            })),
-          });
+          this.finishToolCall(
+            toolCall.callId,
+            {
+              status: 'rendered',
+              title: scene.title,
+              items: scene.items.map(i => ({
+                id: i.id,
+                word: i.targetWord,
+                translation: i.translation,
+              })),
+            },
+            'announce',
+          );
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Failed to design scene.';
           this.emit({ errorMessage: msg });
-          transport.sendToolOutput(toolCall.callId, { status: 'error', message: msg });
+          this.finishToolCall(toolCall.callId, { status: 'error', message: msg }, 'announce');
         } finally {
           this.emit({ isDesigningScene: false });
         }
@@ -1084,12 +1166,16 @@ export class OpenSpeakController {
             config,
             effectiveApiKey,
           );
-          transport.sendToolOutput(toolCall.callId, { status: 'ok', answer });
+          this.finishToolCall(toolCall.callId, { status: 'ok', answer }, 'announce');
         } catch (err) {
-          transport.sendToolOutput(toolCall.callId, {
-            status: 'error',
-            message: err instanceof Error ? err.message : 'Ambient query failed.',
-          });
+          this.finishToolCall(
+            toolCall.callId,
+            {
+              status: 'error',
+              message: err instanceof Error ? err.message : 'Ambient query failed.',
+            },
+            'announce',
+          );
         }
       })();
       return;
@@ -1107,7 +1193,7 @@ export class OpenSpeakController {
         correctionStyle: toolCall.args.correctionStyle,
       };
       void this.saveProfile(patch);
-      transport.sendToolOutput(toolCall.callId, { status: 'saved' });
+      this.finishToolCall(toolCall.callId, { status: 'saved' }, 'silent');
       return;
     }
 
@@ -1137,16 +1223,20 @@ export class OpenSpeakController {
               this.buildPedagogyContext(nextChat),
             );
           }
-          transport.sendToolOutput(toolCall.callId, {
-            status: 'created',
-            title: briefing.title,
-            topic: briefing.topic,
-            comprehensionPrompt: briefing.comprehensionPrompt,
-          });
+          this.finishToolCall(
+            toolCall.callId,
+            {
+              status: 'created',
+              title: briefing.title,
+              topic: briefing.topic,
+              comprehensionPrompt: briefing.comprehensionPrompt,
+            },
+            'announce',
+          );
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Failed to generate listening story.';
           this.emit({ errorMessage: msg });
-          transport.sendToolOutput(toolCall.callId, { status: 'error', message: msg });
+          this.finishToolCall(toolCall.callId, { status: 'error', message: msg }, 'announce');
         } finally {
           this.emit({ isGeneratingBriefing: false });
         }
