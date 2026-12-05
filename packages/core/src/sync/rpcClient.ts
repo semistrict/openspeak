@@ -1,4 +1,4 @@
-import { newHttpBatchRpcSession, type RpcPromise } from 'capnweb';
+import { newHttpBatchRpcSession, newWebSocketRpcSession, type RpcPromise } from 'capnweb';
 import type { ModelEnvConfig } from '../config/env';
 import type {
   AmbientUtterance,
@@ -60,8 +60,19 @@ export interface RpcRemoteStatePayload {
 
 export interface OpenSpeakUserSessionRpc {
   getCurrentUser(): Promise<RpcAuthUser>;
+  subscribe(
+    onState: (state: RpcRemoteStatePayload) => void,
+  ): Promise<{ state: RpcRemoteStatePayload; unsubscribe: () => void }>;
   getState(): Promise<RpcRemoteStatePayload>;
   getPedagogy(): Promise<Partial<PedagogySnapshot>>;
+  completeOnboarding(params: {
+    language: string;
+    cefr: CefrLevel;
+    activeVoice?: string;
+  }): Promise<{ ok: boolean; state: RpcRemoteStatePayload }>;
+  compactConversation(
+    instructions?: string,
+  ): Promise<{ ok: boolean; taskId: number; state: RpcRemoteStatePayload }>;
   upsertMessage(msg: {
     id: string;
     role: 'user' | 'assistant' | 'ambient' | 'system';
@@ -221,6 +232,95 @@ export function getRpcEndpoint(config: ModelEnvConfig): string | null {
     return null;
   }
   return `${base}/rpc`;
+}
+
+export function getRpcWebSocketEndpoint(config: ModelEnvConfig): string | null {
+  const httpUrl = getRpcEndpoint(config);
+  if (!httpUrl) {
+    return null;
+  }
+  if (httpUrl.startsWith('https://')) {
+    return `wss://${httpUrl.slice('https://'.length)}`;
+  }
+  if (httpUrl.startsWith('http://')) {
+    return `ws://${httpUrl.slice('http://'.length)}`;
+  }
+  return null;
+}
+
+export interface LiveRpcSubscription {
+  close(): void;
+}
+
+/**
+ * Opens a persistent Cap'n Web WebSocket session to `/rpc`, authenticates the user's
+ * isolated SQLite Durable Object, and subscribes to live `pi-durable` commit pushes.
+ */
+export async function openLiveStateSubscription(
+  config: ModelEnvConfig,
+  token: string,
+  apiKey: string | undefined,
+  onState: (payload: RpcRemoteStatePayload) => void,
+  onDisconnect?: (err?: unknown) => void,
+): Promise<{ initialState: RpcRemoteStatePayload; subscription: LiveRpcSubscription }> {
+  const wsUrl = getRpcWebSocketEndpoint(config);
+  const trimmedToken = token.trim();
+  if (!wsUrl || !trimmedToken) {
+    throw new Error('Server WebSocket URL and sign-in are required.');
+  }
+
+  const root = newWebSocketRpcSession<OpenSpeakRootRpc>(wsUrl);
+  let closed = false;
+  let remoteUnsubscribe: (() => void) | null = null;
+
+  const disposeRoot = () => {
+    const disposeSym = (Symbol as { dispose?: symbol }).dispose;
+    if (disposeSym) {
+      try {
+        (root as unknown as Record<symbol, (() => void) | undefined>)[disposeSym]?.();
+      } catch {
+        // ignore dispose errors
+      }
+    }
+  };
+
+  root.onRpcBroken?.((err: unknown) => {
+    if (!closed) {
+      closed = true;
+      onDisconnect?.(err);
+    }
+  });
+
+  try {
+    const session = root.authenticate(trimmedToken, apiKey?.trim() || undefined);
+    const { state, unsubscribe } = await session.subscribe(nextState => {
+      if (!closed) {
+        onState(nextState);
+      }
+    });
+    remoteUnsubscribe = unsubscribe;
+    return {
+      initialState: state,
+      subscription: {
+        close() {
+          if (closed) {
+            return;
+          }
+          closed = true;
+          try {
+            remoteUnsubscribe?.();
+          } catch {
+            // ignore
+          }
+          disposeRoot();
+        },
+      },
+    };
+  } catch (err) {
+    closed = true;
+    disposeRoot();
+    throw err;
+  }
 }
 
 /**

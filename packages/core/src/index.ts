@@ -9,3 +9,4 @@ export * from './harness/contextHarness';
 export * from './harness/ambientHarness';
 export * from './sync/rpcClient';
 export * from './sync/doClient';
+export * from './session/controller';

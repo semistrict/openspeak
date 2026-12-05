@@ -92,12 +92,6 @@ function getSecretsFilePath(): string {
   return path.join(dir, 'secrets.json');
 }
 
-function getChatFilePath(): string {
-  const dir = app.getPath('userData');
-  fs.mkdirSync(dir, { recursive: true });
-  return path.join(dir, 'chat.json');
-}
-
 function readSecretsStore(): Record<string, { encrypted: boolean; value: string }> {
   try {
     const raw = fs.readFileSync(getSecretsFilePath(), 'utf8');
@@ -247,17 +241,6 @@ app.whenReady().then(() => {
     } catch {
       return false;
     }
-  });
-  ipcMain.handle('openspeak:loadChat', () => {
-    try {
-      return fs.readFileSync(getChatFilePath(), 'utf8');
-    } catch {
-      return null;
-    }
-  });
-  ipcMain.handle('openspeak:saveChat', (_e, rawJson: string) => {
-    fs.writeFileSync(getChatFilePath(), rawJson, 'utf8');
-    return true;
   });
   ipcMain.handle('openspeak:requestMicPermission', async () => {
     if (process.platform === 'darwin') {

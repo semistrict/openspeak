@@ -23,61 +23,60 @@ import {
 } from "./auth/bouncer.ts";
 import { verifyJwt, type AuthJwtClaims } from "./auth/crypto.ts";
 import {
+	AmbientDoc,
+	applyProfilePatchInDoc,
+	buildCanonicalState,
+	buildTurnModelMessage,
+	captureLexicalItemInDoc,
+	createDurableProficiencyExtension,
+	createDurableTranslatorExtension,
+	detectProductionInDoc,
+	getDueLexicalItemsFromDoc,
+	getPedagogySnapshotFromDoc,
+	initBinaryAudioTables,
+	maybeEnqueueDurableAssessment,
+	PedagogyDoc,
+	readBriefingsFromDoc,
+	readLexicalItemsFromDoc,
+	readProficienciesFromDoc,
+	readProfileFromDoc,
+	SessionMetaDoc,
+	toStrictJson,
+	translateTurnViaDurableFork,
+	TurnAnnotationsDoc,
+	TurnEntry,
+	type DurableProficiencyRecord,
+} from "./durable/store.ts";
+import {
 	buildRangeAudioResponse,
 	generateListeningBriefing,
-	listBriefings,
-	markBriefingListened,
 	readBriefingAudio,
 } from "./pedagogy/briefingGenerator.ts";
 import {
-	createProficiencyExtension,
-	ensureAssessorConversation,
-	recordUserTurnAndMaybeAssess,
-	runAssessmentNow,
+	buildAssessorSystemInstructions,
+	cefrToMidpoint,
+	createEmptyProficiency,
 } from "./pedagogy/proficiencyAgent.ts";
+import { defaultLanguageDisplayName, normalizeLanguageKey } from "./pedagogy/schema.ts";
+import { synthesizePhraseAudio } from "./pedagogy/translatorAgent.ts";
 import {
-	bumpPedagogyVersion,
-	defaultLanguageDisplayName,
-	getLearnerProfile,
-	getPedagogySnapshot,
-	getPedagogyVersion,
-	getProficiency,
-	initPedagogyTables,
-	listProficiencies,
-	normalizeLanguageKey,
-	patchLearnerProfile,
-	resetAllPedagogy,
-} from "./pedagogy/schema.ts";
-import {
-	captureLexicalItem,
-	detectAndRecordProductionMatches,
-	getDueLexicalItems,
-	markLexicalItemsInjected,
-} from "./pedagogy/srsStore.ts";
-import {
-	appendShadowTurnToRootConv,
-	createTranslatorExtension,
-	initTranslatorTables,
-	synthesizePhraseAudio,
-	translateTurnViaFork,
-} from "./pedagogy/translatorAgent.ts";
-import type {
-	AmbientContextState,
-	AmbientUtterance,
-	CefrLevel,
-	ContextualTranslation,
-	ConversationMemory,
-	LanguageProficiency,
-	LearnerProfile,
-	LearnerProfilePatch,
-	LearningScene,
-	LexicalItem,
-	LexicalSource,
-	ListeningBriefing,
-	OpenSpeakState,
-	PedagogySnapshot,
-	PhraseMapping,
-	StoredMessage,
+	EMPTY_LEARNER_PROFILE,
+	type AmbientContextState,
+	type AmbientUtterance,
+	type CefrLevel,
+	type ContextualTranslation,
+	type ConversationMemory,
+	type LanguageProficiency,
+	type LearnerProfile,
+	type LearnerProfilePatch,
+	type LearningScene,
+	type LexicalItem,
+	type LexicalSource,
+	type ListeningBriefing,
+	type OpenSpeakState,
+	type PedagogySnapshot,
+	type PhraseMapping,
+	type StoredMessage,
 } from "./types.ts";
 
 export { AuthDO };
@@ -86,18 +85,6 @@ const CORS_HEADERS: Record<string, string> = {
 	"Access-Control-Allow-Origin": "*",
 	"Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
 	"Access-Control-Allow-Headers": "Content-Type, Authorization, X-OpenAI-Api-Key, X-OpenSpeak-Session",
-};
-
-const DEFAULT_MEMORY: ConversationMemory = {
-	compressedUpToIndex: 0,
-	summary: "",
-	learnerProfile: "",
-	vocabularyLearned: [],
-	recurringCorrections: [],
-	lastCompressedAt: null,
-	compressionCount: 0,
-	knownVocabulary: [],
-	compressedMessageCount: 0,
 };
 
 function jsonResponse(data: unknown, status = 200): Response {
@@ -150,6 +137,27 @@ function extractAssistantText(content: unknown): string {
 	return parts.join("").trim();
 }
 
+export interface StateListenerRpc {
+	onState(state: OpenSpeakState): void | Promise<void>;
+}
+
+class SubscriptionHandle extends RpcTarget {
+	#unsubscribe: () => void;
+
+	constructor(unsubscribe: () => void) {
+		super();
+		this.#unsubscribe = unsubscribe;
+	}
+
+	unsubscribe(): void {
+		this.#unsubscribe();
+	}
+
+	[Symbol.dispose](): void {
+		this.#unsubscribe();
+	}
+}
+
 export class OpenSpeakDO extends DurableObject<Env> {
 	#harness!: Harness;
 	#rootConv!: Conversation;
@@ -157,15 +165,16 @@ export class OpenSpeakDO extends DurableObject<Env> {
 	#assessorConv!: Conversation;
 	#proficiencyExt!: Extension;
 	#translatorExt!: Extension;
+	#subscribers = new Map<string, StateListenerRpc>();
+	#broadcastScheduled = false;
+	#ambientLastHeardAt: number | null = null;
 	#requestApiKey: string | undefined;
 	#sessionId = "default";
 
 	constructor(ctx: DurableObjectState, doEnv: Env) {
 		super(ctx, doEnv);
 		void ctx.blockConcurrencyWhile(async () => {
-			this.#initTables();
-			initPedagogyTables(this.ctx.storage.sql);
-			initTranslatorTables(this.ctx.storage.sql);
+			initBinaryAudioTables(this.ctx.storage.sql);
 
 			const fallback = Date.now() + 60_000;
 			const currentAlarm = await ctx.storage.getAlarm();
@@ -179,11 +188,6 @@ export class OpenSpeakDO extends DurableObject<Env> {
 			};
 
 			const registry = createRegistry();
-			this.#proficiencyExt = createProficiencyExtension({ sql: this.ctx.storage.sql });
-			this.#translatorExt = createTranslatorExtension({ sql: this.ctx.storage.sql });
-			registry.install(this.#proficiencyExt);
-			registry.install(this.#translatorExt);
-
 			this.#harness = await Harness.open(
 				storage,
 				{
@@ -204,19 +208,67 @@ export class OpenSpeakDO extends DurableObject<Env> {
 				},
 			});
 
+			this.#proficiencyExt = createDurableProficiencyExtension({ harness: this.#harness });
+			this.#translatorExt = createDurableTranslatorExtension({
+				harness: this.#harness,
+				rootConvId: () => this.#rootConv.id,
+			});
+			registry.install(this.#proficiencyExt);
+			registry.install(this.#translatorExt);
+
 			this.#ambientConv = await this.#ensureAmbientConversation(modelId);
-			this.#assessorConv = await ensureAssessorConversation(
-				this.#harness,
-				this.ctx.storage.sql,
-				modelId,
-			);
-			await this.#assessorConv.configure(
-				{ extensions: [this.#proficiencyExt] },
+			this.#assessorConv = await this.#ensureAssessorConversation(modelId);
+			const initialAmbient = await this.#harness.snapshot(
+				AmbientDoc,
+				this.#ambientConv.id,
 				BACKGROUND_CONTEXT,
 			);
+			this.#ambientLastHeardAt = initialAmbient?.lastHeardAt ?? null;
+
+			// Observe every stored pi-durable commit and fan out live state updates to connected clients
+			this.#harness.observeCommits({
+				advance: () => {
+					this.#scheduleBroadcast();
+				},
+				end: () => {},
+			});
+
 			await this.#armAlarm(this.#harness.wake());
 			this.#harness.resume();
 		});
+	}
+
+	#scheduleBroadcast(): void {
+		if (this.#subscribers.size === 0 || this.#broadcastScheduled) {
+			return;
+		}
+		this.#broadcastScheduled = true;
+		queueMicrotask(() => {
+			this.#broadcastScheduled = false;
+			if (this.#subscribers.size === 0) {
+				return;
+			}
+			void this.#broadcastCurrentState();
+		});
+	}
+
+	async #broadcastCurrentState(): Promise<void> {
+		if (this.#subscribers.size === 0) {
+			return;
+		}
+		let state: OpenSpeakState;
+		try {
+			state = await this.#buildState();
+		} catch {
+			return;
+		}
+		for (const [id, listener] of Array.from(this.#subscribers.entries())) {
+			try {
+				await listener.onState(state);
+			} catch {
+				this.#subscribers.delete(id);
+			}
+		}
 	}
 
 	#getResetAfterMinutes(): number {
@@ -262,118 +314,88 @@ export class OpenSpeakDO extends DurableObject<Env> {
 		return models;
 	}
 
-	#initTables(): void {
-		this.ctx.storage.sql.exec(`
-			CREATE TABLE IF NOT EXISTS openspeak_meta (
-				key TEXT PRIMARY KEY,
-				value TEXT NOT NULL
-			);
-			CREATE TABLE IF NOT EXISTS openspeak_messages (
-				id TEXT PRIMARY KEY,
-				role TEXT NOT NULL,
-				text TEXT NOT NULL,
-				timestamp INTEGER NOT NULL,
-				kind TEXT,
-				phrases_json TEXT,
-				full_translation TEXT
-			);
-			CREATE INDEX IF NOT EXISTS idx_openspeak_messages_ts
-				ON openspeak_messages (timestamp ASC);
-			CREATE TABLE IF NOT EXISTS openspeak_ambient (
-				id TEXT PRIMARY KEY,
-				text TEXT NOT NULL,
-				timestamp INTEGER NOT NULL
-			);
-			CREATE INDEX IF NOT EXISTS idx_openspeak_ambient_ts
-				ON openspeak_ambient (timestamp ASC);
-		`);
-	}
-
-	#getMeta(key: string): string | null {
-		const rows = this.ctx.storage.sql
-			.exec<{ value: string }>("SELECT value FROM openspeak_meta WHERE key = ?", key)
-			.toArray();
-		return rows[0]?.value ?? null;
-	}
-
-	#setMeta(key: string, value: string): void {
-		this.ctx.storage.sql.exec(
-			"INSERT INTO openspeak_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-			key,
-			value,
-		);
-	}
-
-	#deleteMeta(key: string): void {
-		this.ctx.storage.sql.exec("DELETE FROM openspeak_meta WHERE key = ?", key);
-	}
-
 	async #ensureAmbientConversation(modelId: string): Promise<Conversation> {
-		const savedIdRaw = this.#getMeta("ambient_conversation_id");
-		if (savedIdRaw) {
-			const parsedId = Number(savedIdRaw);
-			if (Number.isFinite(parsedId)) {
-				const existing = await this.#harness.conversation(
-					parsedId as ConversationId,
-					BACKGROUND_CONTEXT,
-				);
-				if (existing) {
-					return existing;
-				}
+		const meta = await this.#harness.snapshot(SessionMetaDoc, BACKGROUND_CONTEXT);
+		if (meta?.ambientConversationId !== null && meta?.ambientConversationId !== undefined) {
+			const existing = await this.#harness.conversation(
+				meta.ambientConversationId as ConversationId,
+				BACKGROUND_CONTEXT,
+			);
+			if (existing) {
+				return existing;
 			}
 		}
-
-		const learningLanguage = this.#getMeta("learning_language");
 		const created = await this.#harness.createConversation(
 			{
 				ownership: { kind: "ownerless" },
 				agent: {
 					model: { provider: "openai", modelId },
 					extensions: [],
-					instructions: buildAmbientSystemInstructions(learningLanguage),
+					instructions: buildAmbientSystemInstructions(meta?.learningLanguage ?? null),
 				},
 			},
 			BACKGROUND_CONTEXT,
 		);
-		this.#setMeta("ambient_conversation_id", String(created.id));
+		await this.#harness.commit(async (tx) => {
+			const doc = await tx.doc(SessionMetaDoc);
+			doc.ambientConversationId = Number(created.id);
+		}, BACKGROUND_CONTEXT);
 		return created;
 	}
 
-	#getAmbientState(): AmbientContextState {
-		const rows = this.ctx.storage.sql
-			.exec<{ id: string; text: string; timestamp: number }>(
-				"SELECT id, text, timestamp FROM openspeak_ambient ORDER BY timestamp ASC LIMIT 240",
-			)
-			.toArray();
-		const utterances: AmbientUtterance[] = rows.map((row) => ({
-			id: row.id,
-			text: row.text,
-			timestamp: row.timestamp,
-		}));
-		const lastHeardRaw = this.#getMeta("ambient_last_heard_at");
-		const startedRaw = this.#getMeta("ambient_started_at");
-		const resetCountRaw = this.#getMeta("ambient_reset_count");
+	async #ensureAssessorConversation(modelId: string): Promise<Conversation> {
+		const meta = await this.#harness.snapshot(SessionMetaDoc, BACKGROUND_CONTEXT);
+		if (meta?.assessorConversationId !== null && meta?.assessorConversationId !== undefined) {
+			const existing = await this.#harness.conversation(
+				meta.assessorConversationId as ConversationId,
+				BACKGROUND_CONTEXT,
+			);
+			if (existing) {
+				await existing.configure(
+					{ model: { provider: "openai", modelId }, extensions: [this.#proficiencyExt] },
+					BACKGROUND_CONTEXT,
+				);
+				return existing;
+			}
+		}
+		const created = await this.#harness.createConversation(
+			{
+				ownership: { kind: "ownerless" },
+				agent: {
+					model: { provider: "openai", modelId },
+					extensions: [this.#proficiencyExt],
+					instructions: buildAssessorSystemInstructions(),
+				},
+			},
+			BACKGROUND_CONTEXT,
+		);
+		await this.#harness.commit(async (tx) => {
+			const doc = await tx.doc(SessionMetaDoc);
+			doc.assessorConversationId = Number(created.id);
+		}, BACKGROUND_CONTEXT);
+		return created;
+	}
+
+	async #getAmbientState(): Promise<AmbientContextState> {
+		const doc = await this.#harness.snapshot(AmbientDoc, this.#ambientConv.id, BACKGROUND_CONTEXT);
 		return {
-			utterances,
-			summary: this.#getMeta("ambient_summary") ?? "",
-			lastHeardAt: lastHeardRaw ? Number(lastHeardRaw) : null,
-			startedAt: startedRaw ? Number(startedRaw) : null,
-			resetCount: resetCountRaw ? Number(resetCountRaw) : 0,
+			utterances: Array.isArray(doc?.utterances)
+				? (doc.utterances as unknown as AmbientUtterance[])
+				: [],
+			summary: doc?.summary ?? "",
+			lastHeardAt: doc?.lastHeardAt ?? null,
+			startedAt: doc?.startedAt ?? null,
+			resetCount: doc?.resetCount ?? 0,
 			resetAfterMinutes: this.#getResetAfterMinutes(),
-			ambientConversationId: this.#ambientConv ? Number(this.#ambientConv.id) : undefined,
+			ambientConversationId: Number(this.#ambientConv.id),
 		};
 	}
 
 	#getAmbientResetDeadline(): number | undefined {
-		const lastHeardRaw = this.#getMeta("ambient_last_heard_at");
-		if (!lastHeardRaw) {
+		if (typeof this.#ambientLastHeardAt !== "number") {
 			return undefined;
 		}
-		const lastHeardAt = Number(lastHeardRaw);
-		if (!Number.isFinite(lastHeardAt)) {
-			return undefined;
-		}
-		return lastHeardAt + this.#getResetAfterMinutes() * 60_000;
+		return this.#ambientLastHeardAt + this.#getResetAfterMinutes() * 60_000;
 	}
 
 	async #armAlarm(wake: Wake): Promise<void> {
@@ -388,13 +410,11 @@ export class OpenSpeakDO extends DurableObject<Env> {
 		if (ambientDeadline !== undefined) {
 			candidates.push(ambientDeadline);
 		}
-
 		if (candidates.length === 0) {
 			await this.ctx.storage.deleteAlarm();
 			return;
 		}
-		const nextAt = Math.min(...candidates);
-		await this.ctx.storage.setAlarm(nextAt);
+		await this.ctx.storage.setAlarm(Math.min(...candidates));
 	}
 
 	async #resetAmbientIfExpired(nowMs = Date.now()): Promise<boolean> {
@@ -402,18 +422,20 @@ export class OpenSpeakDO extends DurableObject<Env> {
 		if (deadline === undefined || nowMs < deadline) {
 			return false;
 		}
-		await this.#resetAmbientContext("inactivity_timeout");
+		await this.#resetAmbientContext();
 		return true;
 	}
 
-	async #resetAmbientContext(_reason: string): Promise<void> {
-		this.ctx.storage.sql.exec("DELETE FROM openspeak_ambient");
-		this.#deleteMeta("ambient_last_heard_at");
-		this.#deleteMeta("ambient_started_at");
-		this.#deleteMeta("ambient_summary");
-		const prevCount = Number(this.#getMeta("ambient_reset_count") ?? "0");
-		this.#setMeta("ambient_reset_count", String(prevCount + 1));
-
+	async #resetAmbientContext(): Promise<void> {
+		this.#ambientLastHeardAt = null;
+		await this.#harness.commit(async (tx) => {
+			const doc = await tx.doc(AmbientDoc, this.#ambientConv.id);
+			doc.utterances = [];
+			doc.summary = "";
+			doc.startedAt = null;
+			doc.lastHeardAt = null;
+			doc.resetCount += 1;
+		}, BACKGROUND_CONTEXT);
 		await this.#ambientConv.reset(undefined, BACKGROUND_CONTEXT);
 		await this.#armAlarm(this.#harness.wake());
 	}
@@ -424,62 +446,22 @@ export class OpenSpeakDO extends DurableObject<Env> {
 		this.#harness.resume();
 	}
 
-	#buildState(): OpenSpeakState {
-		const rows = this.ctx.storage.sql
-			.exec<{
-				id: string;
-				role: string;
-				text: string;
-				timestamp: number;
-				kind: string | null;
-				phrases_json: string | null;
-				full_translation: string | null;
-				contextual_translation_json: string | null;
-			}>(
-				"SELECT id, role, text, timestamp, kind, phrases_json, full_translation, contextual_translation_json FROM openspeak_messages ORDER BY timestamp ASC LIMIT 250",
-			)
-			.toArray();
+	#setUserContext(userId?: string): void {
+		const trimmed = userId?.trim();
+		if (trimmed) {
+			this.#sessionId = trimmed;
+		}
+	}
 
-		const messages: StoredMessage[] = rows.map((row) => ({
-			id: row.id,
-			role: row.role as StoredMessage["role"],
-			text: row.text,
-			timestamp: row.timestamp,
-			kind: (row.kind as StoredMessage["kind"]) ?? undefined,
-			phrases: row.phrases_json ? (JSON.parse(row.phrases_json) as PhraseMapping[]) : undefined,
-			fullTranslation: row.full_translation ?? undefined,
-			contextualTranslation: row.contextual_translation_json
-				? (JSON.parse(row.contextual_translation_json) as ContextualTranslation)
-				: undefined,
-		}));
-
-		const activeSceneRaw = this.#getMeta("active_scene");
-		const memoryRaw = this.#getMeta("memory");
-		const learningLanguage = this.#getMeta("learning_language");
-		const activeVoice =
-			this.#getMeta("active_voice") ?? this.env.OPENAI_REALTIME_VOICE ?? "marin";
-		const pedagogy = getPedagogySnapshot(this.ctx.storage.sql, {
-			languageKey: learningLanguage,
-		});
-
-		return {
+	async #buildState(): Promise<OpenSpeakState> {
+		return buildCanonicalState({
+			harness: this.#harness,
+			rootConv: this.#rootConv,
+			ambientConv: this.#ambientConv,
 			sessionId: this.#sessionId,
-			learningLanguage,
-			activeVoice,
-			messages,
-			activeScene: activeSceneRaw ? (JSON.parse(activeSceneRaw) as LearningScene) : null,
-			memory: memoryRaw
-				? { ...DEFAULT_MEMORY, ...(JSON.parse(memoryRaw) as Partial<ConversationMemory>) }
-				: { ...DEFAULT_MEMORY },
-			ambient: this.#getAmbientState(),
-			rootConversationId: Number(this.#rootConv.id),
-			ambientConversationId: Number(this.#ambientConv.id),
-			profile: pedagogy.profile,
-			proficiencyByLanguage: pedagogy.proficiencyByLanguage,
-			lexicalItems: pedagogy.lexicalItems,
-			activeBriefing: pedagogy.activeBriefing,
-			pedagogyVersion: pedagogy.pedagogyVersion,
-		};
+			defaultVoice: this.env.OPENAI_REALTIME_VOICE || "marin",
+			ambientResetMinutes: this.#getResetAfterMinutes(),
+		});
 	}
 
 	async #runStructuredChatInternal(
@@ -546,15 +528,18 @@ export class OpenSpeakDO extends DurableObject<Env> {
 					fullTranslation?: string;
 				};
 				if (Array.isArray(parsed.phrases)) {
-					this.ctx.storage.sql.exec(
-						"UPDATE openspeak_messages SET phrases_json = ?, full_translation = ? WHERE id = ?",
-						JSON.stringify(parsed.phrases),
-						parsed.fullTranslation ?? null,
-						body.messageId,
-					);
+					const msgId = body.messageId;
+					await this.#harness.commit(async (tx) => {
+						const ann = await tx.doc(TurnAnnotationsDoc, this.#rootConv.id);
+						ann.byMessageId[msgId] = {
+							...ann.byMessageId[msgId],
+							phrases: toStrictJson(parsed.phrases),
+							fullTranslation: parsed.fullTranslation ?? null,
+						};
+					}, BACKGROUND_CONTEXT);
 				}
 			} catch {
-				// Best-effort phrase persistence
+				// Best-effort phrase annotation persistence
 			}
 		}
 
@@ -564,14 +549,22 @@ export class OpenSpeakDO extends DurableObject<Env> {
 		return content;
 	}
 
-	#setUserContext(userId?: string): void {
-		const trimmed = userId?.trim();
-		if (trimmed) {
-			this.#sessionId = trimmed;
-		}
-	}
+	// ---- Workers RPC Methods (100% pi-durable Canonical Store) ----
 
-	// ---- Workers RPC methods (per-user SQLite Durable Object) ----
+	async subscribeState(
+		userId: string,
+		listener: StateListenerRpc,
+	): Promise<{ state: OpenSpeakState; subscription: SubscriptionHandle }> {
+		this.#setUserContext(userId);
+		await this.#resetAmbientIfExpired(Date.now());
+		const subId = `sub_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+		this.#subscribers.set(subId, listener);
+		const state = await this.#buildState();
+		const subscription = new SubscriptionHandle(() => {
+			this.#subscribers.delete(subId);
+		});
+		return { state, subscription };
+	}
 
 	async getState(userId?: string): Promise<OpenSpeakState> {
 		this.#setUserContext(userId);
@@ -580,9 +573,60 @@ export class OpenSpeakDO extends DurableObject<Env> {
 	}
 
 	async getPedagogy(): Promise<PedagogySnapshot> {
-		return getPedagogySnapshot(this.ctx.storage.sql, {
-			languageKey: this.#getMeta("learning_language"),
-		});
+		const [meta, ped] = await Promise.all([
+			this.#harness.snapshot(SessionMetaDoc, BACKGROUND_CONTEXT),
+			this.#harness.snapshot(PedagogyDoc, BACKGROUND_CONTEXT),
+		]);
+		return getPedagogySnapshotFromDoc(ped, meta?.learningLanguage);
+	}
+
+	async completeOnboarding(
+		params: { language: string; cefr: CefrLevel; activeVoice?: string },
+		userId?: string,
+	): Promise<{ ok: true; state: OpenSpeakState }> {
+		this.#setUserContext(userId);
+		const cleanLang = params.language.trim();
+		if (!cleanLang) {
+			throw new Error("language is required.");
+		}
+		const langKey = normalizeLanguageKey(cleanLang) ?? cleanLang.toLowerCase();
+		const now = Date.now();
+		await this.#harness.commit(async (tx) => {
+			const meta = await tx.doc(SessionMetaDoc);
+			meta.learningLanguage = cleanLang;
+			if (params.activeVoice) {
+				meta.activeVoice = params.activeVoice;
+			}
+			const ped = await tx.doc(PedagogyDoc);
+			const profMap = readProficienciesFromDoc(ped);
+			const existing = profMap[langKey];
+			const mid = cefrToMidpoint(params.cefr);
+			const seeded: DurableProficiencyRecord = existing
+				? {
+						...existing,
+						selfReportedCefr: params.cefr,
+						cefr: params.cefr,
+						numericLevel: mid,
+						updatedAt: now,
+					}
+				: {
+						...createEmptyProficiency(langKey, cleanLang, {
+							initialCefr: params.cefr,
+							selfReportedCefr: params.cefr,
+							now,
+						}),
+						turnsSinceAssessment: 0,
+						lastAssessedMessageTs: 0,
+					};
+			ped.proficiencyByLanguage[langKey] = toStrictJson(seeded);
+			ped.version += 1;
+		}, BACKGROUND_CONTEXT);
+
+		await this.#ambientConv.configure(
+			{ instructions: buildAmbientSystemInstructions(cleanLang) },
+			BACKGROUND_CONTEXT,
+		);
+		return { ok: true, state: await this.#buildState() };
 	}
 
 	async upsertMessage(
@@ -593,51 +637,84 @@ export class OpenSpeakDO extends DurableObject<Env> {
 			throw new Error("Invalid message payload.");
 		}
 		const ts = typeof msg.timestamp === "number" ? msg.timestamp : Date.now();
-		const activeLanguage = this.#getMeta("learning_language");
+		const metaSnap = await this.#harness.snapshot(SessionMetaDoc, BACKGROUND_CONTEXT);
+		const activeLanguage = metaSnap?.learningLanguage ?? null;
 		const resolvedLangKey = normalizeLanguageKey(msg.languageKey ?? activeLanguage);
+		const modelId = this.env.OPENAI_SUBAGENT_MODEL || "gpt-6.2-sol";
 
-		this.ctx.storage.sql.exec(
-			`INSERT INTO openspeak_messages (id, role, text, timestamp, kind, phrases_json, full_translation, language_key)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT(id) DO UPDATE SET
-			   text = excluded.text,
-			   kind = COALESCE(excluded.kind, openspeak_messages.kind),
-			   phrases_json = COALESCE(excluded.phrases_json, openspeak_messages.phrases_json),
-			   full_translation = COALESCE(excluded.full_translation, openspeak_messages.full_translation),
-			   language_key = COALESCE(excluded.language_key, openspeak_messages.language_key)`,
-			msg.id,
-			msg.role,
-			msg.text,
-			ts,
-			msg.kind ?? null,
-			msg.phrases ? JSON.stringify(msg.phrases) : null,
-			msg.fullTranslation ?? null,
-			resolvedLangKey,
-		);
+		let isNewTurn = false;
+		let pedagogyVersion = 0;
 
-		if (msg.role === "user" || msg.role === "assistant") {
-			await appendShadowTurnToRootConv(
-				this.ctx.storage.sql,
-				this.#rootConv,
-				this.env.OPENAI_SUBAGENT_MODEL || "gpt-6.2-sol",
-				{
-					id: msg.id,
-					role: msg.role,
-					text: msg.text,
-					timestamp: ts,
-					languageKey: resolvedLangKey,
-				},
-			);
-		}
+		await this.#rootConv.commit(async (tx) => {
+			const ann = await tx.doc(TurnAnnotationsDoc, this.#rootConv.id);
+			const existingAnn = ann.byMessageId[msg.id];
 
-		if (msg.role === "user" && msg.text.trim().length > 0 && resolvedLangKey) {
-			// Fast 0-LLM stealth FSRS-5 production check
-			detectAndRecordProductionMatches(this.ctx.storage.sql, resolvedLangKey, msg.text, ts);
+			if (!existingAnn || existingAnn.entryId === undefined) {
+				isNewTurn = true;
+				const modelMessages =
+					msg.role === "user" || msg.role === "assistant"
+						? [buildTurnModelMessage(msg.role, msg.text, ts, modelId)]
+						: undefined;
+				const entry = await tx.appendEntry(TurnEntry, this.#rootConv.id, {
+					data: {
+						id: msg.id,
+						role: msg.role,
+						text: msg.text,
+						timestamp: ts,
+						...(msg.kind ? { kind: msg.kind } : {}),
+						...(resolvedLangKey ? { languageKey: resolvedLangKey } : {}),
+					},
+					...(modelMessages ? { model: modelMessages } : {}),
+				});
+				ann.byMessageId[msg.id] = {
+					...existingAnn,
+					entryId: Number(entry.id),
+					...(msg.phrases ? { phrases: toStrictJson(msg.phrases) } : {}),
+					...(msg.fullTranslation !== undefined ? { fullTranslation: msg.fullTranslation } : {}),
+				};
+			} else if (msg.phrases || msg.fullTranslation !== undefined) {
+				ann.byMessageId[msg.id] = {
+					...existingAnn,
+					...(msg.phrases ? { phrases: toStrictJson(msg.phrases) } : {}),
+					...(msg.fullTranslation !== undefined ? { fullTranslation: msg.fullTranslation } : {}),
+				};
+			}
 
-			// Non-blocking background pi-durable proficiency assessment when threshold reached
-			await recordUserTurnAndMaybeAssess({
-				sql: this.ctx.storage.sql,
+			const ped = await tx.doc(PedagogyDoc);
+			if (isNewTurn && msg.role === "user" && msg.text.trim().length > 0 && resolvedLangKey) {
+				// 0-LLM stealth FSRS-5 production check
+				detectProductionInDoc(ped, resolvedLangKey, msg.text, ts);
+
+				// Increment user turn counters for CEFR proficiency assessor
+				const profMap = readProficienciesFromDoc(ped);
+				const existingProf =
+					profMap[resolvedLangKey] ??
+					({
+						...createEmptyProficiency(
+							resolvedLangKey,
+							activeLanguage || defaultLanguageDisplayName(resolvedLangKey),
+							{ now: ts },
+						),
+						turnsSinceAssessment: 0,
+						lastAssessedMessageTs: 0,
+					} as DurableProficiencyRecord);
+
+				const nextProf: DurableProficiencyRecord = {
+					...existingProf,
+					totalUserTurns: existingProf.totalUserTurns + 1,
+					turnsSinceAssessment: existingProf.turnsSinceAssessment + 1,
+					updatedAt: ts,
+				};
+				ped.proficiencyByLanguage[resolvedLangKey] = toStrictJson(nextProf);
+				ped.version += 1;
+			}
+			pedagogyVersion = ped.version;
+		}, BACKGROUND_CONTEXT);
+
+		if (isNewTurn && msg.role === "user" && msg.text.trim().length > 0 && resolvedLangKey) {
+			await maybeEnqueueDurableAssessment({
 				harness: this.#harness,
+				rootConv: this.#rootConv,
 				assessorConv: this.#assessorConv,
 				languageKey: resolvedLangKey,
 				displayName: activeLanguage || defaultLanguageDisplayName(resolvedLangKey),
@@ -648,11 +725,7 @@ export class OpenSpeakDO extends DurableObject<Env> {
 			});
 		}
 
-		return {
-			ok: true,
-			id: msg.id,
-			pedagogyVersion: getPedagogyVersion(this.ctx.storage.sql),
-		};
+		return { ok: true, id: msg.id, pedagogyVersion };
 	}
 
 	async updateMeta(
@@ -665,40 +738,62 @@ export class OpenSpeakDO extends DurableObject<Env> {
 		userId?: string,
 	): Promise<{ ok: true; state: OpenSpeakState; pedagogyVersion: number }> {
 		this.#setUserContext(userId);
-		if (body.learningLanguage !== undefined) {
-			if (body.learningLanguage === null) {
-				this.#deleteMeta("learning_language");
-			} else {
-				this.#setMeta("learning_language", body.learningLanguage);
+		let pedagogyVersion = 0;
+
+		await this.#harness.commit(async (tx) => {
+			const meta = await tx.doc(SessionMetaDoc);
+			if (body.learningLanguage !== undefined) {
+				meta.learningLanguage = body.learningLanguage;
 			}
+			if (body.activeVoice !== undefined) {
+				meta.activeVoice = body.activeVoice;
+			}
+			if (body.activeSceneJson !== undefined) {
+				meta.activeScene =
+					body.activeSceneJson === null
+						? null
+						: toStrictJson(JSON.parse(body.activeSceneJson) as LearningScene);
+			}
+			if (body.memory !== undefined) {
+				meta.memory = toStrictJson(body.memory);
+			}
+			const ped = await tx.doc(PedagogyDoc);
+			pedagogyVersion = ped.version;
+		}, BACKGROUND_CONTEXT);
+
+		if (body.learningLanguage !== undefined) {
 			await this.#ambientConv.configure(
 				{ instructions: buildAmbientSystemInstructions(body.learningLanguage) },
 				BACKGROUND_CONTEXT,
 			);
 		}
-		if (body.activeVoice !== undefined) {
-			if (body.activeVoice === null) {
-				this.#deleteMeta("active_voice");
-			} else {
-				this.#setMeta("active_voice", body.activeVoice);
-			}
-		}
-		if (body.activeSceneJson !== undefined) {
-			if (body.activeSceneJson === null) {
-				this.#deleteMeta("active_scene");
-			} else {
-				this.#setMeta("active_scene", body.activeSceneJson);
-			}
-		}
-		if (body.memory !== undefined) {
-			this.#setMeta("memory", JSON.stringify(body.memory));
-		}
 
 		return {
 			ok: true,
-			state: this.#buildState(),
-			pedagogyVersion: getPedagogyVersion(this.ctx.storage.sql),
+			state: await this.#buildState(),
+			pedagogyVersion,
 		};
+	}
+
+	async compactConversation(
+		instructions?: string,
+		apiKeyOverride?: string,
+	): Promise<{ ok: true; taskId: number; state: OpenSpeakState }> {
+		const apiKey = this.#resolveApiKey(apiKeyOverride);
+		if (!apiKey) {
+			throw new Error("OPENAI_API_KEY is not configured on the Cloudflare Worker.");
+		}
+		await this.#armAlarm({ ...this.#harness.wake(), active: true });
+		const taskId = await this.#rootConv.compact(instructions, BACKGROUND_CONTEXT);
+		const settled = await this.#harness.waitForTask(taskId, BACKGROUND_CONTEXT);
+		if (settled.state.outcome.status === "completed") {
+			await this.#harness.commit(async (tx) => {
+				const meta = await tx.doc(SessionMetaDoc);
+				meta.compactionCount += 1;
+				meta.lastCompactedAt = Date.now();
+			}, BACKGROUND_CONTEXT);
+		}
+		return { ok: true, taskId: Number(taskId), state: await this.#buildState() };
 	}
 
 	async clearState(
@@ -706,15 +801,28 @@ export class OpenSpeakDO extends DurableObject<Env> {
 		userId?: string,
 	): Promise<{ ok: true; state: OpenSpeakState }> {
 		this.#setUserContext(userId);
-		this.ctx.storage.sql.exec("DELETE FROM openspeak_messages");
-		this.#deleteMeta("active_scene");
-		this.#deleteMeta("memory");
 		await this.#rootConv.reset(undefined, BACKGROUND_CONTEXT);
+		await this.#harness.commit(async (tx) => {
+			const meta = await tx.doc(SessionMetaDoc);
+			meta.activeScene = null;
+			meta.memory = null;
+			meta.compactedSummary = "";
+			const ann = await tx.doc(TurnAnnotationsDoc, this.#rootConv.id);
+			ann.byMessageId = {};
+			if (options?.resetPedagogy === true) {
+				const ped = await tx.doc(PedagogyDoc);
+				ped.profile = toStrictJson(EMPTY_LEARNER_PROFILE);
+				ped.proficiencyByLanguage = {};
+				ped.lexicalItems = [];
+				ped.briefings = [];
+				ped.assessorRunCount = 0;
+				ped.version += 1;
+			}
+		}, BACKGROUND_CONTEXT);
 		if (options?.resetPedagogy === true) {
-			resetAllPedagogy(this.ctx.storage.sql);
 			await this.#assessorConv.reset(undefined, BACKGROUND_CONTEXT);
 		}
-		return { ok: true, state: this.#buildState() };
+		return { ok: true, state: await this.#buildState() };
 	}
 
 	async patchProfile(patch: LearnerProfilePatch): Promise<{
@@ -723,13 +831,11 @@ export class OpenSpeakDO extends DurableObject<Env> {
 		proficiencyByLanguage: Record<string, LanguageProficiency>;
 		pedagogyVersion: number;
 	}> {
-		const profile = patchLearnerProfile(this.ctx.storage.sql, patch);
-		return {
-			ok: true,
-			profile,
-			proficiencyByLanguage: listProficiencies(this.ctx.storage.sql),
-			pedagogyVersion: getPedagogyVersion(this.ctx.storage.sql),
-		};
+		const result = await this.#harness.commit(async (tx) => {
+			const ped = await tx.doc(PedagogyDoc);
+			return applyProfilePatchInDoc(ped, patch, Date.now());
+		}, BACKGROUND_CONTEXT);
+		return { ok: true, ...result };
 	}
 
 	async assessProficiency(
@@ -741,16 +847,24 @@ export class OpenSpeakDO extends DurableObject<Env> {
 		proficiency?: LanguageProficiency | null;
 		pedagogyVersion: number;
 	}> {
-		const activeLanguage = body.language ?? this.#getMeta("learning_language");
-		const result = await runAssessmentNow({
-			sql: this.ctx.storage.sql,
+		const meta = await this.#harness.snapshot(SessionMetaDoc, BACKGROUND_CONTEXT);
+		const activeLanguage = body.language ?? meta?.learningLanguage ?? null;
+		const langKey = normalizeLanguageKey(body.languageKey ?? activeLanguage);
+		if (!langKey) {
+			const ped = await this.#harness.snapshot(PedagogyDoc, BACKGROUND_CONTEXT);
+			return { ok: true, queued: false, proficiency: null, pedagogyVersion: ped?.version ?? 0 };
+		}
+		const result = await maybeEnqueueDurableAssessment({
 			harness: this.#harness,
+			rootConv: this.#rootConv,
 			assessorConv: this.#assessorConv,
-			languageKey: body.languageKey ?? activeLanguage,
-			displayName: activeLanguage ?? undefined,
+			languageKey: langKey,
+			displayName: activeLanguage || defaultLanguageDisplayName(langKey),
+			assessEveryNTurns: this.#getAssessEveryNTurns(),
 			hasApiKey: Boolean(this.#resolveApiKey(apiKeyOverride)),
-			armAlarm: (wake) => this.#armAlarm(wake),
+			force: true,
 			waitForCompletion: Boolean(body.wait),
+			armAlarm: (wake) => this.#armAlarm(wake),
 		});
 		return { ok: true, ...result };
 	}
@@ -764,19 +878,27 @@ export class OpenSpeakDO extends DurableObject<Env> {
 		category?: string;
 		source?: LexicalSource;
 	}): Promise<{ ok: true; item: LexicalItem; isLapse: boolean; pedagogyVersion: number }> {
-		const langKey = normalizeLanguageKey(body.languageKey ?? this.#getMeta("learning_language"));
+		const meta = await this.#harness.snapshot(SessionMetaDoc, BACKGROUND_CONTEXT);
+		const langKey = normalizeLanguageKey(body.languageKey ?? meta?.learningLanguage);
 		if (!langKey || !body.phrase?.trim() || !body.translation?.trim()) {
 			throw new Error("languageKey, phrase, and translation are required.");
 		}
-		const result = captureLexicalItem(this.ctx.storage.sql, {
-			languageKey: langKey,
-			phrase: body.phrase.trim(),
-			translation: body.translation.trim(),
-			literal: body.literal,
-			contextSentence: body.contextSentence,
-			category: body.category,
-			source: body.source ?? "phrase_hold",
-		});
+		const result = await this.#harness.commit(async (tx) => {
+			const ped = await tx.doc(PedagogyDoc);
+			return captureLexicalItemInDoc(
+				ped,
+				{
+					languageKey: langKey,
+					phrase: body.phrase!.trim(),
+					translation: body.translation!.trim(),
+					literal: body.literal,
+					contextSentence: body.contextSentence,
+					category: body.category,
+					source: body.source ?? "phrase_hold",
+				},
+				Date.now(),
+			);
+		}, BACKGROUND_CONTEXT);
 		return {
 			ok: true,
 			item: result.item,
@@ -790,21 +912,28 @@ export class OpenSpeakDO extends DurableObject<Env> {
 		limit?: number;
 		markInjected?: boolean;
 	}): Promise<{ items: LexicalItem[] }> {
-		const langKey = normalizeLanguageKey(
-			params.languageKey ?? this.#getMeta("learning_language"),
-		);
+		const [meta, ped] = await Promise.all([
+			this.#harness.snapshot(SessionMetaDoc, BACKGROUND_CONTEXT),
+			this.#harness.snapshot(PedagogyDoc, BACKGROUND_CONTEXT),
+		]);
+		const langKey = normalizeLanguageKey(params.languageKey ?? meta?.learningLanguage);
 		if (!langKey) {
 			return { items: [] };
 		}
 		const rawLimit = typeof params.limit === "number" ? params.limit : 3;
 		const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(20, rawLimit) : 3;
-		const items = getDueLexicalItems(this.ctx.storage.sql, langKey, Date.now(), limit);
+		const items = getDueLexicalItemsFromDoc(ped, langKey, Date.now(), limit);
+
 		if (params.markInjected && items.length > 0) {
-			markLexicalItemsInjected(
-				this.ctx.storage.sql,
-				items.map((item) => item.id),
-				Date.now(),
-			);
+			const ids = new Set(items.map((it) => it.id));
+			const now = Date.now();
+			await this.#harness.commit(async (tx) => {
+				const doc = await tx.doc(PedagogyDoc);
+				const next = readLexicalItemsFromDoc(doc).map((it) =>
+					ids.has(it.id) ? { ...it, lastInjectedAt: now } : it,
+				);
+				doc.lexicalItems = next.map((it) => toStrictJson(it));
+			}, BACKGROUND_CONTEXT);
 		}
 		return { items };
 	}
@@ -823,15 +952,24 @@ export class OpenSpeakDO extends DurableObject<Env> {
 		if (!apiKey) {
 			throw new Error("OPENAI_API_KEY is not configured on the Cloudflare Worker.");
 		}
-		const activeLanguage = this.#getMeta("learning_language");
+		const [meta, pedSnap] = await Promise.all([
+			this.#harness.snapshot(SessionMetaDoc, BACKGROUND_CONTEXT),
+			this.#harness.snapshot(PedagogyDoc, BACKGROUND_CONTEXT),
+		]);
+		const activeLanguage = meta?.learningLanguage ?? null;
 		const langKey = normalizeLanguageKey(body.languageKey ?? body.language ?? activeLanguage);
 		if (!langKey) {
 			throw new Error("Set a learning language before generating a briefing.");
 		}
 		const language = body.language?.trim() || activeLanguage || defaultLanguageDisplayName(langKey);
-		const profile = getLearnerProfile(this.ctx.storage.sql);
-		const proficiency = getProficiency(this.ctx.storage.sql, langKey);
-		const dueItems = getDueLexicalItems(this.ctx.storage.sql, langKey, Date.now(), 4);
+		const profile = readProfileFromDoc(pedSnap);
+		const profMap = readProficienciesFromDoc(pedSnap);
+		const proficiency = profMap[langKey] ?? null;
+		const dueItems = getDueLexicalItemsFromDoc(pedSnap, langKey, Date.now(), 4);
+		const recentTitles = readBriefingsFromDoc(pedSnap)
+			.filter((b) => normalizeLanguageKey(b.languageKey) === langKey)
+			.slice(0, 8)
+			.map((b) => b.title);
 
 		const briefing = await generateListeningBriefing({
 			sql: this.ctx.storage.sql,
@@ -847,8 +985,18 @@ export class OpenSpeakDO extends DurableObject<Env> {
 			topic: body.topic,
 			seriesTag: body.seriesTag,
 			islandId: body.islandId,
+			recentTitles,
+			skipMetadataInsert: true,
 		});
-		const pedagogyVersion = bumpPedagogyVersion(this.ctx.storage.sql);
+
+		const pedagogyVersion = await this.#harness.commit(async (tx) => {
+			const doc = await tx.doc(PedagogyDoc);
+			const next = [briefing, ...readBriefingsFromDoc(doc)].slice(0, 30);
+			doc.briefings = next.map((b) => toStrictJson(b));
+			doc.version += 1;
+			return doc.version;
+		}, BACKGROUND_CONTEXT);
+
 		return { ok: true, briefing, pedagogyVersion };
 	}
 
@@ -856,25 +1004,39 @@ export class OpenSpeakDO extends DurableObject<Env> {
 		languageKey?: string | null;
 		limit?: number;
 	}): Promise<{ briefings: ListeningBriefing[] }> {
+		const pedSnap = await this.#harness.snapshot(PedagogyDoc, BACKGROUND_CONTEXT);
 		const langKey = normalizeLanguageKey(params?.languageKey);
 		const rawLimit = typeof params?.limit === "number" ? params.limit : 20;
 		const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(50, rawLimit) : 20;
-		const briefings = listBriefings(this.ctx.storage.sql, langKey, limit);
-		return { briefings };
+		const all = readBriefingsFromDoc(pedSnap);
+		const filtered = langKey
+			? all.filter((b) => normalizeLanguageKey(b.languageKey) === langKey)
+			: all;
+		return { briefings: filtered.slice(0, limit) };
 	}
 
 	async markBriefingListened(
 		briefingId: string,
 	): Promise<{ ok: boolean; listenedAt: number | null; pedagogyVersion: number }> {
-		const result = markBriefingListened(this.ctx.storage.sql, briefingId, Date.now());
-		const pedagogyVersion = result.ok
-			? bumpPedagogyVersion(this.ctx.storage.sql)
-			: getPedagogyVersion(this.ctx.storage.sql);
-		return {
-			ok: result.ok,
-			listenedAt: result.listenedAt,
-			pedagogyVersion,
-		};
+		const now = Date.now();
+		return this.#harness.commit(async (tx) => {
+			const doc = await tx.doc(PedagogyDoc);
+			const list = readBriefingsFromDoc(doc);
+			let found = false;
+			const next = list.map((b) => {
+				if (b.id !== briefingId) {
+					return b;
+				}
+				found = true;
+				return { ...b, listenedAt: now };
+			});
+			if (!found) {
+				return { ok: false, listenedAt: null, pedagogyVersion: doc.version };
+			}
+			doc.briefings = next.map((b) => toStrictJson(b));
+			doc.version += 1;
+			return { ok: true, listenedAt: now, pedagogyVersion: doc.version };
+		}, BACKGROUND_CONTEXT);
 	}
 
 	async getBriefingAudio(
@@ -942,23 +1104,24 @@ export class OpenSpeakDO extends DurableObject<Env> {
 		if (!cleaned) {
 			throw new Error("Missing utterance text.");
 		}
-
 		const nowMs = typeof body.timestamp === "number" ? body.timestamp : Date.now();
 		const autoResetTriggered = await this.#resetAmbientIfExpired(nowMs);
-
 		const id = body.id || `amb_${nowMs}_${Math.random().toString(36).slice(2, 7)}`;
-		this.ctx.storage.sql.exec(
-			"INSERT OR REPLACE INTO openspeak_ambient (id, text, timestamp) VALUES (?, ?, ?)",
-			id,
-			cleaned,
-			nowMs,
-		);
-		if (!this.#getMeta("ambient_started_at")) {
-			this.#setMeta("ambient_started_at", String(nowMs));
-		}
-		this.#setMeta("ambient_last_heard_at", String(nowMs));
 
-		// Passively feed the durable pi-durable ambient subagent context (zero LLM cost until asked!)
+		this.#ambientLastHeardAt = nowMs;
+		await this.#harness.commit(async (tx) => {
+			const doc = await tx.doc(AmbientDoc, this.#ambientConv.id);
+			const next: AmbientUtterance[] = [
+				...(doc.utterances as unknown as AmbientUtterance[]),
+				{ id, text: cleaned, timestamp: nowMs },
+			].slice(-240);
+			doc.utterances = next.map((u) => toStrictJson(u));
+			if (doc.startedAt === null) {
+				doc.startedAt = nowMs;
+			}
+			doc.lastHeardAt = nowMs;
+		}, BACKGROUND_CONTEXT);
+
 		const clockLabel = new Date(nowMs).toISOString().slice(11, 19);
 		await this.#ambientConv.submit(
 			{
@@ -978,20 +1141,18 @@ export class OpenSpeakDO extends DurableObject<Env> {
 			BACKGROUND_CONTEXT,
 		);
 
-		// Arm the 1-hour inactivity DO alarm
 		await this.#armAlarm(this.#harness.wake());
-
 		return {
 			ok: true,
 			id,
 			autoResetTriggered,
-			ambient: this.#getAmbientState(),
+			ambient: await this.#getAmbientState(),
 		};
 	}
 
 	async resetAmbient(): Promise<{ ok: true; ambient: AmbientContextState }> {
-		await this.#resetAmbientContext("manual");
-		return { ok: true, ambient: this.#getAmbientState() };
+		await this.#resetAmbientContext();
+		return { ok: true, ambient: await this.#getAmbientState() };
 	}
 
 	async askAmbient(
@@ -1009,10 +1170,9 @@ export class OpenSpeakDO extends DurableObject<Env> {
 		utteranceCount?: number;
 		ambient?: AmbientContextState;
 	}> {
-		// Direct question -> run through the durable pi-durable ambient conversation!
 		if (body.question && !body.systemPrompt) {
 			const expired = await this.#resetAmbientIfExpired(Date.now());
-			const ambientState = this.#getAmbientState();
+			const ambientState = await this.#getAmbientState();
 			if (expired || ambientState.utterances.length === 0) {
 				return {
 					answer:
@@ -1029,11 +1189,10 @@ export class OpenSpeakDO extends DurableObject<Env> {
 			}
 			this.#requestApiKey = apiKey;
 
+			const meta = await this.#harness.snapshot(SessionMetaDoc, BACKGROUND_CONTEXT);
 			const modelId = body.model || this.env.OPENAI_SUBAGENT_MODEL || "gpt-6.2-sol";
 			const targetLanguage =
-				body.targetLanguage !== undefined
-					? body.targetLanguage
-					: this.#getMeta("learning_language");
+				body.targetLanguage !== undefined ? body.targetLanguage : (meta?.learningLanguage ?? null);
 
 			await this.#ambientConv.configure(
 				{
@@ -1075,7 +1234,6 @@ export class OpenSpeakDO extends DurableObject<Env> {
 			throw new Error(`Ambient subagent did not produce an answer (${settled.status}).`);
 		}
 
-		// Legacy prompt-forwarding mode
 		const wrappedJson = await this.#runStructuredChatInternal(
 			body,
 			{ wrapAnswer: true },
@@ -1107,12 +1265,12 @@ export class OpenSpeakDO extends DurableObject<Env> {
 		if (!messageId) {
 			throw new Error("messageId is required.");
 		}
+		const meta = await this.#harness.snapshot(SessionMetaDoc, BACKGROUND_CONTEXT);
 		const targetLanguage =
 			body.language?.trim() ||
 			(body.languageKey ? defaultLanguageDisplayName(body.languageKey) : "") ||
-			this.#getMeta("learning_language");
-		const result = await translateTurnViaFork({
-			sql: this.ctx.storage.sql,
+			(meta?.learningLanguage ?? null);
+		const result = await translateTurnViaDurableFork({
 			harness: this.#harness,
 			rootConv: this.#rootConv,
 			translatorExtension: this.#translatorExt,
@@ -1140,9 +1298,13 @@ export class OpenSpeakDO extends DurableObject<Env> {
 		if (cleanText.length > 600) {
 			throw new Error("text must be <= 600 characters.");
 		}
-		const targetLanguage = body.language?.trim() || this.#getMeta("learning_language") || "English";
+		const [meta, pedSnap] = await Promise.all([
+			this.#harness.snapshot(SessionMetaDoc, BACKGROUND_CONTEXT),
+			this.#harness.snapshot(PedagogyDoc, BACKGROUND_CONTEXT),
+		]);
+		const targetLanguage = body.language?.trim() || meta?.learningLanguage || "English";
 		const langKey = normalizeLanguageKey(targetLanguage);
-		const prof = langKey ? getProficiency(this.ctx.storage.sql, langKey) : null;
+		const prof = langKey ? readProficienciesFromDoc(pedSnap)[langKey] : null;
 		const result = await synthesizePhraseAudio({
 			sql: this.ctx.storage.sql,
 			apiKey,
@@ -1222,7 +1384,20 @@ export class OpenSpeakDO extends DurableObject<Env> {
 	}
 }
 
-// ---- Cap'n Web Object-Capability RPC between Frontend and Per-User SQLite DO ----
+// ---- Cap'n Web Object-Capability RPC (HTTP batch + Live WebSocket Push) ----
+
+class StateListenerBridge extends RpcTarget implements StateListenerRpc {
+	#cb: (state: OpenSpeakState) => void | Promise<void>;
+
+	constructor(cb: (state: OpenSpeakState) => void | Promise<void>) {
+		super();
+		this.#cb = cb;
+	}
+
+	onState(state: OpenSpeakState): void | Promise<void> {
+		return this.#cb(state);
+	}
+}
 
 class UserSessionRpc extends RpcTarget {
 	#userStub: DurableObjectStub<OpenSpeakDO>;
@@ -1254,12 +1429,33 @@ class UserSessionRpc extends RpcTarget {
 		};
 	}
 
+	async subscribe(
+		onState: (state: OpenSpeakState) => void | Promise<void>,
+	): Promise<{ state: OpenSpeakState; unsubscribe: () => void }> {
+		const bridge = new StateListenerBridge(onState);
+		const { state, subscription } = await this.#userStub.subscribeState(this.#claims.sub, bridge);
+		return {
+			state,
+			unsubscribe: () => {
+				void subscription.unsubscribe();
+			},
+		};
+	}
+
 	getState(): Promise<OpenSpeakState> {
 		return this.#userStub.getState(this.#claims.sub);
 	}
 
 	getPedagogy(): Promise<PedagogySnapshot> {
 		return this.#userStub.getPedagogy();
+	}
+
+	completeOnboarding(params: {
+		language: string;
+		cefr: CefrLevel;
+		activeVoice?: string;
+	}): Promise<{ ok: true; state: OpenSpeakState }> {
+		return this.#userStub.completeOnboarding(params, this.#claims.sub);
 	}
 
 	upsertMessage(
@@ -1291,6 +1487,10 @@ class UserSessionRpc extends RpcTarget {
 		);
 	}
 
+	compactConversation(instructions?: string): Promise<{ ok: true; taskId: number; state: OpenSpeakState }> {
+		return this.#userStub.compactConversation(instructions, this.#apiKey);
+	}
+
 	clearState(options?: {
 		resetPedagogy?: boolean;
 	}): Promise<{ ok: true; state: OpenSpeakState }> {
@@ -1317,11 +1517,13 @@ class UserSessionRpc extends RpcTarget {
 		return this.#userStub.captureLexicalItem(params);
 	}
 
-	getDueLexicalItems(params: {
-		languageKey?: string | null;
-		limit?: number;
-		markInjected?: boolean;
-	} = {}) {
+	getDueLexicalItems(
+		params: {
+			languageKey?: string | null;
+			limit?: number;
+			markInjected?: boolean;
+		} = {},
+	) {
 		return this.#userStub.getDueLexicalItems(params);
 	}
 
@@ -1357,7 +1559,11 @@ class UserSessionRpc extends RpcTarget {
 		instructions?: string;
 	}): Promise<{ value?: string; client_secret?: { value?: string }; error?: { message?: string } }> {
 		const res = await this.#userStub.createRealtimeSession(params, this.#apiKey);
-		let parsed: { value?: string; client_secret?: { value?: string }; error?: { message?: string } };
+		let parsed: {
+			value?: string;
+			client_secret?: { value?: string };
+			error?: { message?: string };
+		};
 		try {
 			parsed = JSON.parse(res.payloadJson) as typeof parsed;
 		} catch {
@@ -1482,7 +1688,10 @@ class UserSessionRpc extends RpcTarget {
 		return res.invites;
 	}
 
-	async addInvite(email: string, role?: string): Promise<{ email: string; role: "admin" | "member" }> {
+	async addInvite(
+		email: string,
+		role?: string,
+	): Promise<{ email: string; role: "admin" | "member" }> {
 		const res = await this.#authStub.addInvite(
 			{ ...this.#claims, role: this.#effectiveRole },
 			{ email, role },
@@ -1608,17 +1817,18 @@ export default {
 
 		const url = new URL(request.url);
 
-		// Cap'n Web RPC endpoint (HTTP batch + WebSocket) backed by per-user SQLite DO Workers RPC
+		// Cap'n Web RPC endpoint (HTTP batch + WebSocket live push) backed by pi-durable per-user SQLite DO
 		if (url.pathname === "/rpc") {
 			return newWorkersRpcResponse(request, new OpenSpeakRpcEntrypoint());
 		}
 
-		// Public health check (no user data exposed)
+		// Public health check
 		if (request.method === "GET" && url.pathname === "/health") {
 			return jsonResponse({
 				ok: true,
 				runtime: "cloudflare-durable-object",
 				storage: "sqlite-only",
+				canonicalStore: "@earendil-works/pi-durable",
 				doTransport: "workers-rpc",
 				clientRpc: "capnweb",
 				rpcEndpoint: "/rpc",
@@ -1656,7 +1866,7 @@ export default {
 				requestUsername: true,
 			});
 
-		// Public Bouncer OIDC Web PKCE Redirect Flow (for https://openspeak.semistrict.com PWA)
+		// Public Bouncer OIDC Web PKCE Redirect Flow
 		if (request.method === "GET" && url.pathname === "/auth/bouncer/login") {
 			const jwtSecret = env.JWT_SECRET?.trim();
 			if (!jwtSecret) {
@@ -1692,10 +1902,7 @@ export default {
 				});
 			} catch (err) {
 				const msg = err instanceof Error ? err.message : "Could not start Bouncer login.";
-				return Response.redirect(
-					`${url.origin}/#auth_error=${encodeURIComponent(msg)}`,
-					302,
-				);
+				return Response.redirect(`${url.origin}/#auth_error=${encodeURIComponent(msg)}`, 302);
 			}
 		}
 
@@ -1715,24 +1922,19 @@ export default {
 			if (!jwtSecret) {
 				return redirectWithError("Server auth is not configured.");
 			}
-
 			const oauthError = url.searchParams.get("error");
 			if (oauthError) {
-				const desc = url.searchParams.get("error_description") || oauthError;
-				return redirectWithError(desc);
+				return redirectWithError(url.searchParams.get("error_description") || oauthError);
 			}
-
 			const code = url.searchParams.get("code")?.trim() || "";
 			const returnedState = url.searchParams.get("state")?.trim() || "";
 			if (!code || !returnedState) {
 				return redirectWithError("Missing authorization code from Bouncer.");
 			}
-
 			const pkce = await verifyPkceCookie(readCookie(request, PKCE_COOKIE_NAME), jwtSecret);
 			if (!pkce || pkce.state !== returnedState) {
 				return redirectWithError("Sign-in session expired or state mismatch. Please try again.");
 			}
-
 			try {
 				const auth = await createBouncerClient().exchangeCode({
 					code,
@@ -1754,7 +1956,7 @@ export default {
 			}
 		}
 
-		// Public Bouncer OIDC Device Flow routes (Post-Quantum ML-DSA-65 verified)
+		// Public Bouncer OIDC Device Flow
 		if (request.method === "POST" && url.pathname === "/auth/bouncer/device/start") {
 			try {
 				// OpenSpeak mints its own session JWT and never uses Bouncer refresh tokens.
@@ -1804,10 +2006,7 @@ export default {
 				redirectUri: body.redirectUri,
 				origin: url.origin,
 			});
-			if (!res.ok) {
-				return errorResponse(res.error, res.status);
-			}
-			return jsonResponse(res);
+			return res.ok ? jsonResponse(res) : errorResponse(res.error, res.status);
 		}
 
 		if (request.method === "GET" && url.pathname === "/auth/verify") {
@@ -1826,10 +2025,7 @@ export default {
 				code?: string;
 			};
 			const res = await authStub.verifyMagicCodeOrToken(body);
-			if (!res.ok) {
-				return errorResponse(res.error, res.status);
-			}
-			return jsonResponse(res);
+			return res.ok ? jsonResponse(res) : errorResponse(res.error, res.status);
 		}
 
 		// Serve static PWA assets for non-API GET requests when ASSETS binding is present
@@ -1837,7 +2033,7 @@ export default {
 			return env.ASSETS.fetch(request);
 		}
 
-		// Every API endpoint requires a valid signed JWT belonging to an approved user
+		// Authenticated REST compatibility routes (all delegating via Workers RPC)
 		const authHeader = request.headers.get("authorization")?.trim() ?? "";
 		const bearer = authHeader.toLowerCase().startsWith("bearer ")
 			? authHeader.slice(7).trim()
@@ -1856,7 +2052,6 @@ export default {
 			return errorResponse("Invalid or expired sign-in token. Please sign in again.", 401);
 		}
 
-		// Check live allowlist for legacy magic-link tokens; Bouncer tokens are cryptographically verified at issuance
 		let effectiveRole: "admin" | "member" = claims.role;
 		if (claims.provider !== "bouncer") {
 			const allowCheck = await authStub.isEmailAllowed(claims.email);
@@ -1869,11 +2064,7 @@ export default {
 		if (request.method === "GET" && url.pathname === "/auth/me") {
 			return jsonResponse({
 				ok: true,
-				user: {
-					id: claims.sub,
-					email: claims.email,
-					role: effectiveRole,
-				},
+				user: { id: claims.sub, email: claims.email, role: effectiveRole },
 			});
 		}
 
@@ -1899,7 +2090,6 @@ export default {
 			return errorResponse("Method not allowed.", 405);
 		}
 
-		// Route exclusively to the authenticated user's isolated per-user SQLite DO via Workers RPC
 		const userStub = env.OPENSPEAK_DO.getByName(
 			claims.sub,
 		) as unknown as DurableObjectStub<OpenSpeakDO>;
@@ -2000,13 +2190,11 @@ export default {
 			}
 			const listenedMatch = url.pathname.match(/^\/briefings\/([^/]+)\/listened$/);
 			if (request.method === "POST" && listenedMatch?.[1]) {
-				const briefingId = decodeURIComponent(listenedMatch[1]);
-				return jsonResponse(await userStub.markBriefingListened(briefingId));
+				return jsonResponse(await userStub.markBriefingListened(decodeURIComponent(listenedMatch[1])));
 			}
 			const audioMatch = url.pathname.match(/^\/briefings\/([^/]+)\/audio$/);
 			if (request.method === "GET" && audioMatch?.[1]) {
-				const briefingId = decodeURIComponent(audioMatch[1]);
-				const audio = await userStub.getBriefingAudio(briefingId);
+				const audio = await userStub.getBriefingAudio(decodeURIComponent(audioMatch[1]));
 				return buildRangeAudioResponse(audio, request.headers.get("range"), CORS_HEADERS);
 			}
 			if (request.method === "POST" && url.pathname === "/session") {

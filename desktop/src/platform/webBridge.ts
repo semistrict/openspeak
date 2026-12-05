@@ -1,7 +1,6 @@
 import type { OpenSpeakDesktopBridge } from '../../electron/preload';
 
 const SECRET_PREFIX = 'openspeak:secret:';
-const CHAT_STORAGE_KEY = 'openspeak:chat:v1';
 const LOG_BUFFER_LIMIT = 200;
 
 let webMode = false;
@@ -81,21 +80,6 @@ export function installWebBridgeIfNeeded(): void {
         } else {
           window.localStorage.setItem(`${SECRET_PREFIX}${key}`, value);
         }
-        return true;
-      } catch {
-        return false;
-      }
-    },
-    async loadChat() {
-      try {
-        return window.localStorage.getItem(CHAT_STORAGE_KEY);
-      } catch {
-        return null;
-      }
-    },
-    async saveChat(rawJson: string) {
-      try {
-        window.localStorage.setItem(CHAT_STORAGE_KEY, rawJson);
         return true;
       } catch {
         return false;

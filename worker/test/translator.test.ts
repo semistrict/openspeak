@@ -58,6 +58,17 @@ describe("pi-durable shadow follower, fork context inheritance & cached TTS", ()
 			});
 
 			// Seed messages into openspeak_messages
+			sql.exec(
+				`CREATE TABLE IF NOT EXISTS openspeak_messages (
+					id TEXT PRIMARY KEY,
+					role TEXT NOT NULL,
+					text TEXT NOT NULL,
+					timestamp INTEGER NOT NULL,
+					language_key TEXT,
+					pi_entry_id INTEGER,
+					contextual_translation_json TEXT
+				)`,
+			);
 			const t0 = 1_760_000_000_000;
 			sql.exec(
 				`INSERT INTO openspeak_messages (id, role, text, timestamp, language_key) VALUES

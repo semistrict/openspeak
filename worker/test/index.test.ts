@@ -1,4 +1,4 @@
-import { SELF } from "cloudflare:test";
+import { env, runInDurableObject, SELF } from "cloudflare:test";
 import { newHttpBatchRpcSession } from "capnweb";
 import { expect, it, vi } from "vite-plus/test";
 import { signJwt } from "../src/auth/crypto.ts";
@@ -453,4 +453,74 @@ it("supports Cap'n Web RPC (/rpc) pipelining directly into per-user SQLite Durab
 	} finally {
 		vi.stubGlobal("fetch", originalFetch);
 	}
+});
+
+it("stores all state canonically in @earendil-works/pi-durable (zero openspeak_messages table) and supports completeOnboarding over Cap'n Web", async () => {
+	const healthRes = await SELF.fetch("https://example.com/health");
+	const health = (await healthRes.json()) as {
+		canonicalStore: string;
+		storage: string;
+		doTransport: string;
+		clientRpc: string;
+	};
+	expect(health.canonicalStore).toBe("@earendil-works/pi-durable");
+	expect(health.storage).toBe("sqlite-only");
+	expect(health.doTransport).toBe("workers-rpc");
+	expect(health.clientRpc).toBe("capnweb");
+
+	const token = await signJwt(
+		{
+			sub: "usr_pi_canonical",
+			email: "ramon@echophase.com",
+			role: "admin",
+			provider: "bouncer",
+		},
+		TEST_JWT_SECRET,
+	);
+
+	interface OnboardingRpc {
+		authenticate(
+			token: string,
+		): {
+			completeOnboarding(input: {
+				language: string;
+				cefr: "A1" | "A2" | "B1" | "B2" | "C1" | "C2";
+				activeVoice?: string | null;
+			}): Promise<{ ok: true; state: OpenSpeakState; pedagogyVersion: number }>;
+			getState(): Promise<OpenSpeakState>;
+		};
+	}
+
+	const originalFetch = globalThis.fetch;
+	vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+		SELF.fetch(input, init),
+	);
+	try {
+		const api = newHttpBatchRpcSession<OnboardingRpc>("https://example.com/rpc");
+		const res = await api.authenticate(token).completeOnboarding({
+			language: "French",
+			cefr: "A2",
+			activeVoice: "cedar",
+		});
+		expect(res.ok).toBe(true);
+		expect(res.state.learningLanguage).toBe("French");
+		expect(res.state.activeVoice).toBe("cedar");
+		expect(res.state.proficiencyByLanguage?.french?.cefr).toBe("A2");
+	} finally {
+		vi.stubGlobal("fetch", originalFetch);
+	}
+
+	// Verify inside SQLite DO directly that legacy openspeak_messages table does NOT exist
+	const stub = env.OPENSPEAK_DO.get(env.OPENSPEAK_DO.idFromName("usr_pi_canonical"));
+	const tables = await runInDurableObject(stub, (_instance, state) => {
+		return state.storage.sql
+			.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")
+			.toArray()
+			.map((row) => row.name);
+	});
+	expect(tables).not.toContain("openspeak_messages");
+	expect(tables).not.toContain("openspeak_meta");
+	expect(tables).not.toContain("openspeak_ambient");
+	expect(tables).toContain("openspeak_briefing_audio");
+	expect(tables).toContain("openspeak_tts_cache");
 });

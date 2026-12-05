@@ -16,7 +16,9 @@
     "./agents/phraseMapper": "./src/agents/phraseMapper.ts",
     "./harness/contextHarness": "./src/harness/contextHarness.ts",
     "./harness/ambientHarness": "./src/harness/ambientHarness.ts",
-    "./sync/doClient": "./src/sync/doClient.ts"
+    "./sync/doClient": "./src/sync/doClient.ts",
+    "./sync/rpcClient": "./src/sync/rpcClient.ts",
+    "./session/controller": "./src/session/controller.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit"

@@ -240,6 +240,8 @@ export interface GenerateListeningBriefingOptions {
 	seriesTag?: string | null;
 	islandId?: string | null;
 	maxAudioBlobs?: number;
+	recentTitles?: string[];
+	skipMetadataInsert?: boolean;
 	now?: number;
 	fetchFn?: typeof fetch;
 }
@@ -1339,7 +1341,21 @@ export async function generateListeningBriefing(
 	options: GenerateListeningBriefingOptions,
 ): Promise<ListeningBriefing> {
 	const { sql } = options;
-	ensureBriefingTables(sql);
+	if (!options.skipMetadataInsert) {
+		ensureBriefingTables(sql);
+	} else {
+		sql.exec(`
+			CREATE TABLE IF NOT EXISTS openspeak_briefing_audio (
+				briefing_id TEXT PRIMARY KEY,
+				mime_type TEXT NOT NULL DEFAULT 'audio/mpeg',
+				audio_bytes BLOB NOT NULL,
+				size_bytes INTEGER NOT NULL,
+				created_at INTEGER NOT NULL
+			);
+			CREATE INDEX IF NOT EXISTS idx_openspeak_briefing_audio_created
+				ON openspeak_briefing_audio (created_at DESC);
+		`);
+	}
 
 	const apiKey = options.apiKey.trim();
 	if (!apiKey) {
@@ -1363,13 +1379,16 @@ export async function generateListeningBriefing(
 	const now = options.now ?? Date.now();
 	const maxAudioBlobs = options.maxAudioBlobs ?? DEFAULT_MAX_AUDIO_BLOBS;
 
-	const recentTitleRows = sql
-		.exec<{ title: string }>(
-			"SELECT title FROM openspeak_briefings WHERE language_key = ? ORDER BY created_at DESC, id DESC LIMIT 8",
-			languageKey,
-		)
-		.toArray();
-	const recentTitles = recentTitleRows.map((row) => row.title).filter(Boolean);
+	const recentTitles = options.skipMetadataInsert
+		? (options.recentTitles ?? []).filter(Boolean).slice(0, 8)
+		: sql
+				.exec<{ title: string }>(
+					"SELECT title FROM openspeak_briefings WHERE language_key = ? ORDER BY created_at DESC, id DESC LIMIT 8",
+					languageKey,
+				)
+				.toArray()
+				.map((row) => row.title)
+				.filter(Boolean);
 
 	const selectedDueItems = (options.dueItems ?? []).slice(0, 4);
 	const { systemPrompt, userPrompt } = buildBriefingPrompts({
@@ -1486,8 +1505,9 @@ export async function generateListeningBriefing(
 		parsed.comprehensionPrompt?.trim() || `What stood out to you in this ${language} story?`;
 	const recycledLexicalIds = detectRecycledLexicalIds(timedSegments, selectedDueItems);
 
-	sql.exec(
-		`INSERT INTO openspeak_briefings (
+	if (!options.skipMetadataInsert) {
+		sql.exec(
+			`INSERT INTO openspeak_briefings (
 			id,
 			language_key,
 			language,
@@ -1504,22 +1524,23 @@ export async function generateListeningBriefing(
 			created_at,
 			listened_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		briefingId,
-		languageKey,
-		language,
-		title,
-		topic,
-		seriesTag ?? null,
-		islandId ?? null,
-		targetCefr,
-		voiceConfig.voice,
-		audioDurationMs,
-		JSON.stringify(timedSegments),
-		comprehensionPrompt,
-		JSON.stringify(recycledLexicalIds),
-		now,
-		null,
-	);
+			briefingId,
+			languageKey,
+			language,
+			title,
+			topic,
+			seriesTag ?? null,
+			islandId ?? null,
+			targetCefr,
+			voiceConfig.voice,
+			audioDurationMs,
+			JSON.stringify(timedSegments),
+			comprehensionPrompt,
+			JSON.stringify(recycledLexicalIds),
+			now,
+			null,
+		);
+	}
 
 	if (hasAudio && audioBytes) {
 		const exactBuffer = audioBytes.buffer.slice(

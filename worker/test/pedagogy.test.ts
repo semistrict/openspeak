@@ -63,8 +63,16 @@ describe("Pedagogy SQLite Schema, Migration & Learner Profile", () => {
 		const stub = getIsolatedStub("schema-migration");
 		await runInDurableObject(stub, async (_instance, state) => {
 			const sql = state.storage.sql;
+			// Create a pre-migration openspeak_messages table to test schema migration helper
+			sql.exec(
+				`CREATE TABLE IF NOT EXISTS openspeak_messages (
+					id TEXT PRIMARY KEY,
+					role TEXT NOT NULL,
+					text TEXT NOT NULL,
+					timestamp INTEGER NOT NULL
+				)`,
+			);
 
-			// Before initPedagogyTables, OpenSpeakDO already created openspeak_messages without language_key
 			const beforeCols = sql
 				.exec<{ name: string }>("PRAGMA table_info(openspeak_messages)")
 				.toArray()
@@ -72,7 +80,25 @@ describe("Pedagogy SQLite Schema, Migration & Learner Profile", () => {
 			expect(beforeCols).toContain("id");
 
 			// Run twice to guarantee idempotency
+			sql.exec(
+				`CREATE TABLE IF NOT EXISTS openspeak_messages (
+					id TEXT PRIMARY KEY,
+					role TEXT NOT NULL,
+					text TEXT NOT NULL,
+					timestamp INTEGER NOT NULL,
+					language_key TEXT
+				)`,
+			);
 			initPedagogyTables(sql);
+			sql.exec(
+				`CREATE TABLE IF NOT EXISTS openspeak_messages (
+					id TEXT PRIMARY KEY,
+					role TEXT NOT NULL,
+					text TEXT NOT NULL,
+					timestamp INTEGER NOT NULL,
+					language_key TEXT
+				)`,
+			);
 			initPedagogyTables(sql);
 
 			const afterCols = sql
@@ -118,6 +144,15 @@ describe("Pedagogy SQLite Schema, Migration & Learner Profile", () => {
 		const stub = getIsolatedStub("profile-crud");
 		await runInDurableObject(stub, async (_instance, state) => {
 			const sql = state.storage.sql;
+			sql.exec(
+				`CREATE TABLE IF NOT EXISTS openspeak_messages (
+					id TEXT PRIMARY KEY,
+					role TEXT NOT NULL,
+					text TEXT NOT NULL,
+					timestamp INTEGER NOT NULL,
+					language_key TEXT
+				)`,
+			);
 			initPedagogyTables(sql);
 
 			const empty = getLearnerProfile(sql);
@@ -406,6 +441,15 @@ describe("FSRS-5 Stealth SRS Store", () => {
 		const stub = getIsolatedStub("srs-store");
 		await runInDurableObject(stub, async (_instance, state) => {
 			const sql = state.storage.sql;
+			sql.exec(
+				`CREATE TABLE IF NOT EXISTS openspeak_messages (
+					id TEXT PRIMARY KEY,
+					role TEXT NOT NULL,
+					text TEXT NOT NULL,
+					timestamp INTEGER NOT NULL,
+					language_key TEXT
+				)`,
+			);
 			initPedagogyTables(sql);
 			const t0 = 1_700_000_000_000;
 
@@ -556,6 +600,15 @@ describe("pi-durable Proficiency Assessor Extension & Cadence", () => {
 		const stub = getIsolatedStub("pi-durable-assessor");
 		await runInDurableObject(stub, async (_instance, state) => {
 			const sql = state.storage.sql;
+			sql.exec(
+				`CREATE TABLE IF NOT EXISTS openspeak_messages (
+					id TEXT PRIMARY KEY,
+					role TEXT NOT NULL,
+					text TEXT NOT NULL,
+					timestamp INTEGER NOT NULL,
+					language_key TEXT
+				)`,
+			);
 			initPedagogyTables(sql);
 			setMetaValue(sql, "learning_language", "Japanese");
 
@@ -633,6 +686,15 @@ describe("pi-durable Proficiency Assessor Extension & Cadence", () => {
 			expect(sameConv.id).toBe(assessorConv.id);
 			expect(getMetaValue(sql, "assessor_conversation_id")).toBe(String(assessorConv.id));
 
+			sql.exec(
+				`CREATE TABLE IF NOT EXISTS openspeak_messages (
+					id TEXT PRIMARY KEY,
+					role TEXT NOT NULL,
+					text TEXT NOT NULL,
+					timestamp INTEGER NOT NULL,
+					language_key TEXT
+				)`,
+			);
 			const insertMsg = (id: string, role: "user" | "assistant", text: string, ts: number) => {
 				sql.exec(
 					`INSERT INTO openspeak_messages (id, role, text, timestamp, language_key)
@@ -847,6 +909,15 @@ describe("pi-durable Proficiency Assessor Extension & Cadence", () => {
 		const stub = getIsolatedStub("insufficient-signal");
 		await runInDurableObject(stub, async (_instance, state) => {
 			const sql = state.storage.sql;
+			sql.exec(
+				`CREATE TABLE IF NOT EXISTS openspeak_messages (
+					id TEXT PRIMARY KEY,
+					role TEXT NOT NULL,
+					text TEXT NOT NULL,
+					timestamp INTEGER NOT NULL,
+					language_key TEXT
+				)`,
+			);
 			initPedagogyTables(sql);
 
 			const registry = createRegistry();

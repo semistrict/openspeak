@@ -4,8 +4,6 @@ export interface OpenSpeakDesktopBridge {
   getEnv(): Promise<Record<string, string>>;
   getSecret(key: string): Promise<string>;
   setSecret(key: string, value: string): Promise<boolean>;
-  loadChat(): Promise<string | null>;
-  saveChat(rawJson: string): Promise<boolean>;
   requestMicPermission(): Promise<boolean>;
   log(tag: string, message: string): Promise<boolean>;
   getLogPath(): Promise<string>;
@@ -18,9 +16,6 @@ const api: OpenSpeakDesktopBridge = {
   getSecret: (key: string) => ipcRenderer.invoke('openspeak:getSecret', key) as Promise<string>,
   setSecret: (key: string, value: string) =>
     ipcRenderer.invoke('openspeak:setSecret', key, value) as Promise<boolean>,
-  loadChat: () => ipcRenderer.invoke('openspeak:loadChat') as Promise<string | null>,
-  saveChat: (rawJson: string) =>
-    ipcRenderer.invoke('openspeak:saveChat', rawJson) as Promise<boolean>,
   requestMicPermission: () =>
     ipcRenderer.invoke('openspeak:requestMicPermission') as Promise<boolean>,
   log: (tag: string, message: string) =>

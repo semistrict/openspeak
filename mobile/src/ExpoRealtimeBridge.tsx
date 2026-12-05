@@ -6,28 +6,29 @@ import {
   type WebViewMessageEvent,
   type WebViewProps,
 } from 'react-native-webview';
-import { resolveVoiceForLanguage, type ModelEnvConfig } from '../../src/config/env';
-import { getCefrVadEagerness, getCefrVadSilenceMs } from '../../src/pedagogy/proficiency';
-import { buildServerHeaders, getServerAuthToken } from '../../src/sync/doClient';
 import {
   buildHydrationEvents,
   buildInstructions,
+  createRealtimeSessionOnDO,
+  getCefrVadEagerness,
+  getCefrVadSilenceMs,
+  getServerAuthToken,
   parseRealtimeEvent,
   parseToolCallEvent,
   REALTIME_TOOLS,
+  resolveVoiceForLanguage,
+  type ChatMessage,
+  type ConnectionState,
+  type ConversationMemory,
+  type LearningScene,
+  type ListeningBriefing,
+  type ModelEnvConfig,
+  type PedagogyContext,
   type RealtimeServerEvent,
   type RealtimeToolCall,
-} from '../../src/realtime/protocol';
-import type {
-  ChatMessage,
-  ConnectionState,
-  ConversationMemory,
-  LearningScene,
-  ListeningBriefing,
-  PedagogyContext,
-  SceneItem,
-  VoiceInputMode,
-} from '../../src/types';
+  type SceneItem,
+  type VoiceInputMode,
+} from '@openspeak/core';
 
 export interface ExpoConnectContext {
   learningLanguage: string | null;
@@ -522,11 +523,9 @@ async function mintEphemeralToken(
 ): Promise<{ token: string; resolvedVoice: string }> {
   const serverUrl = config.tokenServerUrl.trim();
   if (serverUrl.length > 0) {
-    const endpoint = serverUrl.endsWith('/') ? `${serverUrl}session` : `${serverUrl}/session`;
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: buildServerHeaders(apiKey),
-      body: JSON.stringify({
+    const data = await createRealtimeSessionOnDO(
+      config,
+      {
         model: config.realtimeModel,
         voice: preferredVoice,
         instructions: buildInstructions(
@@ -535,13 +534,9 @@ async function mintEphemeralToken(
           context.scene,
           context.pedagogy,
         ),
-      }),
-    });
-    if (!res.ok) {
-      const body = await res.text();
-      throw new Error(`Token server error (${res.status}): ${body || res.statusText}`);
-    }
-    const data = (await res.json()) as ClientSecretResponse;
+      },
+      apiKey,
+    );
     const token = data.value ?? data.client_secret?.value;
     if (!token) {
       throw new Error('Token server did not return an ephemeral secret.');

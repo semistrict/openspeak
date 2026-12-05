@@ -292,6 +292,52 @@ function hydrateLearnerProfile(raw?: Partial<LearnerProfile> | null): LearnerPro
   };
 }
 
+export function hydrateRemoteStatePayload(payload: RpcRemoteStatePayload): ChatState {
+  const messages: ChatMessage[] = Array.isArray(payload.messages)
+    ? payload.messages
+        .filter(m => m.role === 'user' || m.role === 'assistant' || m.role === 'ambient')
+        .map(m => ({
+          id: m.id,
+          role: m.role as ChatMessage['role'],
+          text: m.text,
+          createdAt: m.timestamp,
+          status: 'final',
+          phrases: Array.isArray(m.phrases) ? m.phrases : undefined,
+          fullTranslation: m.fullTranslation,
+          contextualTranslation: m.contextualTranslation,
+          languageKey: m.languageKey,
+        }))
+    : [];
+
+  const ambientBase = createEmptyAmbientContext(payload.ambient?.startedAt ?? Date.now());
+  return {
+    learningLanguage: payload.learningLanguage ?? null,
+    activeVoice: payload.activeVoice ?? null,
+    messages,
+    memory: {
+      ...EMPTY_MEMORY,
+      ...(payload.memory ?? {}),
+    },
+    ambient: {
+      ...ambientBase,
+      startedAt: payload.ambient?.startedAt ?? ambientBase.startedAt,
+      lastHeardAt: payload.ambient?.lastHeardAt ?? null,
+      utterances: Array.isArray(payload.ambient?.utterances) ? payload.ambient.utterances : [],
+      summary: payload.ambient?.summary ?? '',
+    },
+    scene: payload.activeScene ?? null,
+    profile: hydrateLearnerProfile(payload.profile),
+    proficiencyByLanguage:
+      payload.proficiencyByLanguage && typeof payload.proficiencyByLanguage === 'object'
+        ? payload.proficiencyByLanguage
+        : {},
+    lexicalItems: Array.isArray(payload.lexicalItems) ? payload.lexicalItems : [],
+    activeBriefing: payload.activeBriefing ?? null,
+    pedagogyVersion:
+      typeof payload.pedagogyVersion === 'number' ? payload.pedagogyVersion : 0,
+  };
+}
+
 export async function fetchStateFromDO(
   config: ModelEnvConfig,
   apiKey?: string,
@@ -306,52 +352,38 @@ export async function fetchStateFromDO(
       apiKey,
       session => session.getState(),
     );
-    const messages: ChatMessage[] = Array.isArray(payload.messages)
-      ? payload.messages
-          .filter(m => m.role === 'user' || m.role === 'assistant' || m.role === 'ambient')
-          .map(m => ({
-            id: m.id,
-            role: m.role as ChatMessage['role'],
-            text: m.text,
-            createdAt: m.timestamp,
-            status: 'final',
-            phrases: Array.isArray(m.phrases) ? m.phrases : undefined,
-            fullTranslation: m.fullTranslation,
-            contextualTranslation: m.contextualTranslation,
-            languageKey: m.languageKey,
-          }))
-      : [];
-
-    const ambientBase = createEmptyAmbientContext(payload.ambient?.startedAt ?? Date.now());
-    return {
-      learningLanguage: payload.learningLanguage ?? null,
-      activeVoice: payload.activeVoice ?? null,
-      messages,
-      memory: {
-        ...EMPTY_MEMORY,
-        ...(payload.memory ?? {}),
-      },
-      ambient: {
-        ...ambientBase,
-        startedAt: payload.ambient?.startedAt ?? ambientBase.startedAt,
-        lastHeardAt: payload.ambient?.lastHeardAt ?? null,
-        utterances: Array.isArray(payload.ambient?.utterances) ? payload.ambient.utterances : [],
-        summary: payload.ambient?.summary ?? '',
-      },
-      scene: payload.activeScene ?? null,
-      profile: hydrateLearnerProfile(payload.profile),
-      proficiencyByLanguage:
-        payload.proficiencyByLanguage && typeof payload.proficiencyByLanguage === 'object'
-          ? payload.proficiencyByLanguage
-          : {},
-      lexicalItems: Array.isArray(payload.lexicalItems) ? payload.lexicalItems : [],
-      activeBriefing: payload.activeBriefing ?? null,
-      pedagogyVersion:
-        typeof payload.pedagogyVersion === 'number' ? payload.pedagogyVersion : 0,
-    };
+    return hydrateRemoteStatePayload(payload);
   } catch {
     return null;
   }
+}
+
+export async function completeOnboardingOnDO(
+  config: ModelEnvConfig,
+  params: { language: string; cefr: CefrLevel; activeVoice?: string },
+  apiKey?: string,
+): Promise<ChatState | null> {
+  if (!hasRpcConfig(config)) {
+    return null;
+  }
+  const res = await withUserRpc(config, currentAuthToken, apiKey, session =>
+    session.completeOnboarding(params),
+  );
+  return res.state ? hydrateRemoteStatePayload(res.state) : null;
+}
+
+export async function compactConversationOnDO(
+  config: ModelEnvConfig,
+  instructions?: string,
+  apiKey?: string,
+): Promise<ChatState | null> {
+  if (!hasRpcConfig(config)) {
+    return null;
+  }
+  const res = await withUserRpc(config, currentAuthToken, apiKey, session =>
+    session.compactConversation(instructions),
+  );
+  return res.state ? hydrateRemoteStatePayload(res.state) : null;
 }
 
 export interface SyncMessageResult {
