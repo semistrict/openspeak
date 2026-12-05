@@ -7,6 +7,7 @@ import {
   type GestureResponderEvent,
   type LayoutChangeEvent,
 } from 'react-native';
+import { resolveActiveBriefingSegmentIndex } from '@openspeak/core';
 import { fonts, theme } from '../theme';
 import type { BriefingSegment, ListeningBriefing, PhraseSegment } from '../types';
 import {
@@ -54,38 +55,6 @@ function formatClock(ms: number): string {
   return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
 }
 
-function resolveActiveSegmentIndex(
-  segments: BriefingSegment[],
-  positionMs: number,
-  effectiveDurationMs: number,
-  nominalDurationMs: number,
-  isPlaying: boolean,
-): number {
-  if (segments.length === 0) {
-    return -1;
-  }
-  if (positionMs <= 0 && !isPlaying) {
-    return 0;
-  }
-  const scale =
-    effectiveDurationMs > 0 && nominalDurationMs > 0
-      ? effectiveDurationMs / nominalDurationMs
-      : 1;
-
-  for (let i = 0; i < segments.length; i++) {
-    const seg = segments[i];
-    if (!seg) {
-      continue;
-    }
-    const start = seg.startMs * scale;
-    const end = seg.endMs * scale;
-    if (positionMs >= start && (positionMs < end || i === segments.length - 1)) {
-      return i;
-    }
-  }
-  return segments.length - 1;
-}
-
 export function BriefingCard({
   briefing,
   audioPlaying = false,
@@ -121,7 +90,7 @@ export function BriefingCard({
       ? Math.max(0, Math.min(1, audioPositionMs / effectiveDurationMs))
       : 0;
 
-  const activeSegmentIndex = resolveActiveSegmentIndex(
+  const activeSegmentIndex = resolveActiveBriefingSegmentIndex(
     briefing.segments,
     audioPositionMs,
     effectiveDurationMs,

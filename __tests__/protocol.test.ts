@@ -1,3 +1,4 @@
+import { resolveActiveBriefingSegmentIndex } from '@openspeak/core';
 import { normalizePhraseMapping } from '../src/agents/phraseMapper';
 import {
   buildSceneDesignerPrompts,
@@ -1025,5 +1026,28 @@ describe('Dynamic pedagogical instructions, new Realtime tools & CEFR-scaled VAD
     // PTT mode disables server/semantic VAD (turn_detection: null)
     const pttEvt = buildSessionUpdateEvent(ENV, 'Spanish', EMPTY_MEMORY, null, null, null, 'ptt');
     expect(pttEvt.session.audio.input.turn_detection).toBeNull();
+  });
+
+  it('keeps briefing segment highlight monotonic across inter-segment pauses without jumping back to segment 0', () => {
+    const segments = [
+      { id: 'seg-1', text: 'One', translation: 'One', phrases: [], startMs: 0, endMs: 5000 },
+      { id: 'seg-2', text: 'Two', translation: 'Two', phrases: [], startMs: 5350, endMs: 11000 },
+      { id: 'seg-3', text: 'Three', translation: 'Three', phrases: [], startMs: 11350, endMs: 18000 },
+    ];
+
+    // Idle at 0:00 -> no segment highlighted
+    expect(resolveActiveBriefingSegmentIndex(segments, 0, 18000, 18000, false)).toBe(-1);
+    // Playing at 0:00 -> first segment
+    expect(resolveActiveBriefingSegmentIndex(segments, 0, 18000, 18000, true)).toBe(0);
+    // Inside 350ms gap between seg-1 and seg-2 -> stays on seg-1 (index 0)
+    expect(resolveActiveBriefingSegmentIndex(segments, 5150, 18000, 18000, true)).toBe(0);
+    // Entering seg-2 -> index 1
+    expect(resolveActiveBriefingSegmentIndex(segments, 5350, 18000, 18000, true)).toBe(1);
+    // Inside 350ms gap between seg-2 and seg-3 -> stays on seg-2 (index 1), NOT index 0 or 2!
+    expect(resolveActiveBriefingSegmentIndex(segments, 11100, 18000, 18000, true)).toBe(1);
+    // Entering seg-3 -> index 2
+    expect(resolveActiveBriefingSegmentIndex(segments, 11350, 18000, 18000, true)).toBe(2);
+    // At/past end -> stays on last segment
+    expect(resolveActiveBriefingSegmentIndex(segments, 18500, 18000, 18000, true)).toBe(2);
   });
 });

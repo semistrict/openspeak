@@ -44,6 +44,10 @@ export function MobileBriefingCard({
   speedRef.current = speed;
   const onListenedRef = useRef(onListened);
   onListenedRef.current = onListened;
+  const configRef = useRef(config);
+  configRef.current = config;
+  const listenedAtRef = useRef(briefing.listenedAt);
+  listenedAtRef.current = briefing.listenedAt;
 
   const player = useAudioPlayer(null, { updateInterval: 150 });
   const status = useAudioPlayerStatus(player);
@@ -58,7 +62,7 @@ export function MobileBriefingCard({
     }
     setLocalUri(null);
     setAudioError(null);
-    listenedNotifiedRef.current = briefing.listenedAt ? briefing.id : null;
+    listenedNotifiedRef.current = listenedAtRef.current ? briefing.id : null;
 
     if (!briefing.hasAudio) {
       setAudioLoading(false);
@@ -82,7 +86,7 @@ export function MobileBriefingCard({
     void (async () => {
       try {
         const { buffer, contentType } = await fetchBriefingAudioArrayBuffer(
-          config,
+          configRef.current,
           briefing.id,
           apiKey,
         );
@@ -112,7 +116,7 @@ export function MobileBriefingCard({
     return () => {
       cancelled = true;
     };
-  }, [apiKey, briefing.hasAudio, briefing.id, briefing.listenedAt, config, player]);
+  }, [apiKey, briefing.hasAudio, briefing.id, config.tokenServerUrl, player]);
 
   // Load cached file URI into expo-audio player
   useEffect(() => {

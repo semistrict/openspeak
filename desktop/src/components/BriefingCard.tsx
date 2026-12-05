@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import {
   fetchBriefingAudioArrayBuffer,
+  resolveActiveBriefingSegmentIndex,
   type BriefingSegment,
   type ListeningBriefing,
   type ModelEnvConfig,
@@ -65,6 +66,12 @@ export function BriefingCard({
   onPhraseHoldRef.current = onPhraseHold;
   const onListenedRef = useRef(onListened);
   onListenedRef.current = onListened;
+  const configRef = useRef(config);
+  configRef.current = config;
+  const initialDurationRef = useRef(briefing.audioDurationMs || 0);
+  initialDurationRef.current = briefing.audioDurationMs || 0;
+  const listenedAtRef = useRef(briefing.listenedAt);
+  listenedAtRef.current = briefing.listenedAt;
 
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [audioLoading, setAudioLoading] = useState(false);
@@ -83,10 +90,10 @@ export function BriefingCard({
 
     setIsPlaying(false);
     setCurrentTimeMs(0);
-    setDurationMs(briefing.audioDurationMs || 0);
+    setDurationMs(initialDurationRef.current);
     setAudioError(null);
     setAudioUrl(null);
-    listenedNotifiedRef.current = briefing.listenedAt ? briefing.id : null;
+    listenedNotifiedRef.current = listenedAtRef.current ? briefing.id : null;
 
     if (!briefing.hasAudio) {
       setAudioLoading(false);
@@ -97,7 +104,7 @@ export function BriefingCard({
     void (async () => {
       try {
         const { buffer, contentType } = await fetchBriefingAudioArrayBuffer(
-          config,
+          configRef.current,
           briefing.id,
           apiKey,
         );
@@ -127,7 +134,7 @@ export function BriefingCard({
         URL.revokeObjectURL(createdUrl);
       }
     };
-  }, [apiKey, briefing.audioDurationMs, briefing.hasAudio, briefing.id, briefing.listenedAt, config]);
+  }, [apiKey, briefing.hasAudio, briefing.id, config.tokenServerUrl]);
 
   // Apply playbackRate whenever toggled or audio loads
   useEffect(() => {
@@ -173,33 +180,14 @@ export function BriefingCard({
   }, [briefing.segments, durationMs]);
 
   const activeSegmentId = useMemo(() => {
-    if (!isPlaying && currentTimeMs <= 0) {
-      return null;
-    }
-    const segs = briefing.segments;
-    if (segs.length === 0) {
-      return null;
-    }
-    const nominalEnd =
-      briefing.audioDurationMs > 0
-        ? briefing.audioDurationMs
-        : segs[segs.length - 1]?.endMs || 0;
-    const scale =
-      nominalEnd > 0 && effectiveDurationMs > 0 ? effectiveDurationMs / nominalEnd : 1;
-
-    for (let i = 0; i < segs.length; i += 1) {
-      const seg = segs[i];
-      if (!seg) {
-        continue;
-      }
-      const start = seg.startMs * scale;
-      const end = seg.endMs * scale;
-      const isLast = i === segs.length - 1;
-      if (currentTimeMs >= start && (currentTimeMs < end || isLast)) {
-        return seg.id;
-      }
-    }
-    return segs[0]?.id ?? null;
+    const idx = resolveActiveBriefingSegmentIndex(
+      briefing.segments,
+      currentTimeMs,
+      effectiveDurationMs,
+      briefing.audioDurationMs,
+      isPlaying,
+    );
+    return idx >= 0 ? (briefing.segments[idx]?.id ?? null) : null;
   }, [briefing.audioDurationMs, briefing.segments, currentTimeMs, effectiveDurationMs, isPlaying]);
 
   useEffect(() => {

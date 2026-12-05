@@ -1,5 +1,6 @@
 export * from './types';
 export * from './config/env';
+export * from './pedagogy/briefing';
 export * from './pedagogy/proficiency';
 export * from './pedagogy/srs';
 export * from './realtime/protocol';
