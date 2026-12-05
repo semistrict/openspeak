@@ -186,15 +186,36 @@ function OpenSpeakMobileApp() {
           const cacheFile = new File(Paths.cache, `tts-v3-${hashCacheKey(cacheKey)}.wav`);
           if (!cacheFile.exists || cacheFile.size === 0) {
             cacheFile.create({ intermediates: true, overwrite: true });
-            cacheFile.write(new Uint8Array(buffer));
+            await cacheFile.write(new Uint8Array(buffer));
           }
-          await setAudioModeAsync({ playsInSilentMode: true });
+          await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
           const player = ttsPlayerRef.current;
           if (ttsActiveUriRef.current === cacheFile.uri) {
             await player.seekTo(0).catch(() => {});
           } else {
-            player.replace({ uri: cacheFile.uri });
             ttsActiveUriRef.current = cacheFile.uri;
+            await new Promise<void>(resolve => {
+              let done = false;
+              const finish = () => {
+                if (done) {
+                  return;
+                }
+                done = true;
+                clearTimeout(loadTimer);
+                loadSub.remove();
+                resolve();
+              };
+              const loadTimer = setTimeout(finish, 1500);
+              const loadSub = player.addListener('playbackStatusUpdate', st => {
+                if (st.isLoaded) {
+                  finish();
+                }
+              });
+              player.replace({ uri: cacheFile.uri });
+              if (player.isLoaded) {
+                finish();
+              }
+            });
             await player.seekTo(0).catch(() => {});
           }
           ttsPlayStartedAtRef.current = Date.now();

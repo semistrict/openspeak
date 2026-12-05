@@ -161,7 +161,7 @@ export function MobileBriefingCard({
     }
     void (async () => {
       try {
-        await setAudioModeAsync({ playsInSilentMode: true });
+        await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
         if (
           status.didJustFinish ||
           (status.duration > 0 && status.currentTime >= status.duration - 0.15)
