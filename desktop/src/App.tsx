@@ -1929,11 +1929,9 @@ export function App() {
       <div className="app-shell">
         <div className="auth-gate">
           <img className="auth-gate-logo" src="./icon.png" alt="OpenSpeak" />
-          <div className="auth-gate-badge">Waitlist Protected · Bouncer</div>
           <h1 className="auth-gate-title">OpenSpeak</h1>
           <p className="auth-gate-sub">
-            Your playful real-time voice language tutor. Sign in with Bouncer to access your
-            sessions, stories, and vocabulary.
+            Your playful real-time voice language tutor. Sign in to start speaking.
           </p>
           {errorMessage ? (
             <div className="banner error" style={{ margin: 0, width: '100%' }}>
