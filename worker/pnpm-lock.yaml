@@ -13,8 +13,8 @@ importers:
   .:
     dependencies:
       '@bouncer/client':
-        specifier: ^0.2.0
-        version: 0.2.0
+        specifier: ^0.4.0
+        version: 0.4.0
       '@earendil-works/chord':
         specifier: ^1.7.0
         version: 1.7.0(esbuild@0.28.2)(ws@8.23.1)
@@ -159,8 +159,8 @@ packages:
   '@blazediff/core@1.10.0':
     resolution: {integrity: sha512-AOQff0zgR7cGsZL+4E7hVkmujoPUpm0J9xzWGWZj5wCjd3gmxESXAPfKyuzs93VdpQNFhHlBhfOjrcZ+XTERtQ==}
 
-  '@bouncer/client@0.2.0':
-    resolution: {integrity: sha512-VNE1Qt85B98uVVijP62022ztcVZ6KQsoGU3n05vf/ByCmK1D528ZTDfjCJ0mNZifWI+tGhsq5Abaucf9iP7JTw==}
+  '@bouncer/client@0.4.0':
+    resolution: {integrity: sha512-FzYylfE+vOSdLiTY0dsyC8F5kvVg5yLYjEXdXFOr6LudPiaOeK5crdJ83+CMj+eMvG9s6L3egdNA0J0HvIPtPA==}
 
   '@cloudflare/build-output-utils@1.0.0-rc.6':
     resolution: {integrity: sha512-76HLkywpc/bIuWhY8nmNzy1pcLHCeK3p8SC6wdAtB1MYcbJK9fp+E2O+vwh4TcqWUJZJ9mNnMOxulF1zbHL5LA==}
@@ -2231,7 +2231,7 @@ snapshots:
 
   '@blazediff/core@1.10.0': {}
 
-  '@bouncer/client@0.2.0':
+  '@bouncer/client@0.4.0':
     dependencies:
       '@noble/post-quantum': 0.7.1
 

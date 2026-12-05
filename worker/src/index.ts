@@ -1864,7 +1864,24 @@ export default {
 					.map((s) => s.trim().toLowerCase())
 					.filter(Boolean),
 				requestUsername: true,
+				...(env.BOUNCER_ORIGIN_SEED ? { originKey: { seed: env.BOUNCER_ORIGIN_SEED } } : {}),
 			});
+
+		// Public origin document: Bouncer reads this origin's ML-DSA-65 public key(s) and its
+		// non-sensitive role/org policy from here. Must stay unauthenticated and redirect-free.
+		if (request.method === "GET" && url.pathname === "/.well-known/bouncer.json") {
+			if (!env.BOUNCER_ORIGIN_SEED) {
+				return jsonResponse({ error: "BOUNCER_ORIGIN_SEED is not configured." }, 503);
+			}
+			const doc = await createBouncerClient().getWellKnownBouncerJson();
+			return new Response(JSON.stringify(doc), {
+				status: 200,
+				headers: {
+					"Content-Type": "application/json",
+					"Cache-Control": "public, max-age=300",
+				},
+			});
+		}
 
 		// Public Bouncer OIDC Web PKCE Redirect Flow
 		if (request.method === "GET" && url.pathname === "/auth/bouncer/login") {

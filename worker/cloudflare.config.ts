@@ -28,6 +28,7 @@ export default defineConfig({
 			notFoundHandling: "single-page-application",
 			runWorkerFirst: [
 				"/health",
+				"/.well-known/bouncer.json",
 				"/rpc",
 				"/auth/*",
 				"/admin/*",
@@ -68,6 +69,8 @@ export default defineConfig({
 			EMAIL: bindings.sendEmail(),
 			OPENAI_API_KEY: bindings.secret(),
 			JWT_SECRET: bindings.secret(),
+			// ML-DSA-65 origin key seed (`bqs_...`) published via /.well-known/bouncer.json.
+			BOUNCER_ORIGIN_SEED: bindings.secret(),
 			EMAIL_FROM: bindings.text("login@mail.semistrict.com"),
 			ALLOWED_EMAILS: bindings.text("ramon@echophase.com"),
 			BOUNCER_ISSUER: bindings.text("https://bouncer.semistrict.com"),

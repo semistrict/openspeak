@@ -1,4 +1,5 @@
 import { env, runInDurableObject, SELF } from "cloudflare:test";
+import { generateOriginKeyPair } from "@bouncer/client";
 import { newHttpBatchRpcSession } from "capnweb";
 import { expect, it, vi } from "vite-plus/test";
 import { signJwt } from "../src/auth/crypto.ts";
@@ -60,6 +61,30 @@ it("exposes public /health and blocks unauthenticated API requests with 401", as
 
 	const srsDueRes = await SELF.fetch("https://example.com/srs/due");
 	expect(srsDueRes.status).toBe(401);
+});
+
+it("serves the Bouncer origin document at /.well-known/bouncer.json without auth", async () => {
+	const res = await SELF.fetch("https://example.com/.well-known/bouncer.json", {
+		redirect: "manual",
+	});
+	expect(res.status).toBe(200);
+	expect(res.headers.get("Content-Type")).toBe("application/json");
+	expect(res.headers.get("Cache-Control")).toBe("public, max-age=300");
+
+	const expectedKey = await generateOriginKeyPair({ seed: env.BOUNCER_ORIGIN_SEED });
+	const doc = (await res.json()) as {
+		origin: string;
+		waitlist: boolean;
+		request_username: boolean;
+		keys: Array<{ kid: string; alg: string; use: string; public_key: string }>;
+		admins?: unknown;
+	};
+	expect(doc.origin).toBe("https://example.com");
+	expect(doc.waitlist).toBe(true);
+	expect(doc.request_username).toBe(true);
+	expect(doc.keys).toEqual([expectedKey.wellKnownKey]);
+	expect(doc.keys[0].alg).toBe("ML-DSA-65");
+	expect(doc).not.toHaveProperty("admins");
 });
 
 it("enforces invite-only magic-link requests via Cloudflare Email Sending", async () => {
