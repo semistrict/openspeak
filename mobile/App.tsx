@@ -1,4 +1,4 @@
-import { setAudioModeAsync, useAudioPlayer, useAudioPlayerStatus } from 'expo-audio';
+import { setAudioModeAsync, useAudioPlayer } from 'expo-audio';
 import * as Clipboard from 'expo-clipboard';
 import { File, Paths } from 'expo-file-system';
 import { StatusBar } from 'expo-status-bar';
@@ -51,11 +51,14 @@ function hashCacheKey(input: string): string {
 function OpenSpeakMobileApp() {
   const [showSettings, setShowSettings] = useState(false);
   const bridgeRef = useRef<ExpoRealtimeHandle>(null);
-  const ttsPlayer = useAudioPlayer(null, { updateInterval: 200 });
-  const ttsStatus = useAudioPlayerStatus(ttsPlayer);
+  const ttsPlayer = useAudioPlayer(null, { updateInterval: 100 });
   const ttsPlayerRef = useRef(ttsPlayer);
   ttsPlayerRef.current = ttsPlayer;
   const ttsEndedCallbackRef = useRef<(() => void) | null>(null);
+  const ttsActiveUriRef = useRef<string | null>(null);
+  const ttsSawPlayingRef = useRef(false);
+  const ttsPlayStartedAtRef = useRef(0);
+  const ttsFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const controller = useMemo(
     () =>
@@ -140,24 +143,80 @@ function OpenSpeakMobileApp() {
       stopAmbient: () => bridgeRef.current?.stopAmbient(),
     };
 
+    const clearTtsTimer = () => {
+      if (ttsFallbackTimerRef.current) {
+        clearTimeout(ttsFallbackTimerRef.current);
+        ttsFallbackTimerRef.current = null;
+      }
+    };
+
+    const finishTtsPlayback = () => {
+      clearTtsTimer();
+      ttsSawPlayingRef.current = false;
+      const cb = ttsEndedCallbackRef.current;
+      ttsEndedCallbackRef.current = null;
+      cb?.();
+    };
+
+    const statusSub = ttsPlayerRef.current.addListener('playbackStatusUpdate', status => {
+      if (!ttsEndedCallbackRef.current) {
+        return;
+      }
+      if (status.playing) {
+        ttsSawPlayingRef.current = true;
+        return;
+      }
+      if (
+        (status.didJustFinish &&
+          (ttsSawPlayingRef.current || Date.now() - ttsPlayStartedAtRef.current > 250)) ||
+        (ttsSawPlayingRef.current &&
+          status.duration > 0 &&
+          status.currentTime >= status.duration - 0.08)
+      ) {
+        finishTtsPlayback();
+      }
+    });
+
     const audio: AudioPlaybackAdapter = {
       play: async (cacheKey, buffer, _contentType, onEnded, onError) => {
         try {
+          clearTtsTimer();
+          ttsSawPlayingRef.current = false;
+          ttsEndedCallbackRef.current = null;
           const cacheFile = new File(Paths.cache, `tts-v3-${hashCacheKey(cacheKey)}.wav`);
           if (!cacheFile.exists || cacheFile.size === 0) {
             cacheFile.create({ intermediates: true, overwrite: true });
             cacheFile.write(new Uint8Array(buffer));
           }
           await setAudioModeAsync({ playsInSilentMode: true });
+          const player = ttsPlayerRef.current;
+          if (ttsActiveUriRef.current === cacheFile.uri) {
+            await player.seekTo(0).catch(() => {});
+          } else {
+            player.replace({ uri: cacheFile.uri });
+            ttsActiveUriRef.current = cacheFile.uri;
+            await player.seekTo(0).catch(() => {});
+          }
+          ttsPlayStartedAtRef.current = Date.now();
           ttsEndedCallbackRef.current = onEnded;
-          ttsPlayerRef.current.replace({ uri: cacheFile.uri });
-          ttsPlayerRef.current.play();
+          player.play();
+          // Safety net in case iOS AVPlayer finishes a short clip without emitting didJustFinish
+          const estimatedMs = Math.max(1200, Math.ceil(Math.max(0, buffer.byteLength - 44) / 48) + 1200);
+          ttsFallbackTimerRef.current = setTimeout(() => {
+            if (ttsEndedCallbackRef.current === onEnded) {
+              finishTtsPlayback();
+            }
+          }, estimatedMs);
         } catch {
+          clearTtsTimer();
+          ttsSawPlayingRef.current = false;
           ttsEndedCallbackRef.current = null;
           onError();
         }
       },
       stop: () => {
+        clearTtsTimer();
+        ttsSawPlayingRef.current = false;
         ttsEndedCallbackRef.current = null;
         try {
           ttsPlayerRef.current.pause();
@@ -170,18 +229,11 @@ function OpenSpeakMobileApp() {
     controller.attachAdapters(transport, audio);
     void controller.boot();
     return () => {
+      clearTtsTimer();
+      statusSub.remove();
       controller.dispose();
     };
   }, [controller]);
-
-  // Clear speaking indicator when expo-audio finishes playback
-  useEffect(() => {
-    if (ttsStatus.didJustFinish) {
-      const cb = ttsEndedCallbackRef.current;
-      ttsEndedCallbackRef.current = null;
-      cb?.();
-    }
-  }, [ttsStatus.didJustFinish]);
 
   // Refresh session clock when returning to foreground
   useEffect(() => {
