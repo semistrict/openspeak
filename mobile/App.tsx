@@ -5,6 +5,7 @@ import { StatusBar } from 'expo-status-bar';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   AppState,
+  Image,
   KeyboardAvoidingView,
   Linking,
   Platform,
@@ -20,11 +21,12 @@ import {
   fetchCurrentUser,
   getActiveProficiency,
   OpenSpeakController,
+  resolveVoiceForLanguage,
   type AudioPlaybackAdapter,
   type VoiceTransportAdapter,
 } from '@openspeak/core';
 import { ChatView } from '../src/components/ChatView';
-import { HeadphonesIcon, LoadingDotsIcon } from '../src/components/Icons';
+import { OnboardingStage } from '../src/components/OnboardingStage';
 import { SceneStage } from '../src/components/SceneStage';
 import { SettingsModal } from '../src/components/SettingsModal';
 import { VoiceBar } from '../src/components/VoiceBar';
@@ -34,6 +36,8 @@ import { fonts, theme } from '../src/theme';
 import { ExpoRealtimeBridge, type ExpoRealtimeHandle } from './src/ExpoRealtimeBridge';
 import { expoStorage } from './src/expoStorage';
 import { MobileBriefingCard } from './src/MobileBriefingCard';
+
+const APP_ICON = require('./assets/icon.png');
 
 function hashCacheKey(input: string): string {
   let hash = 2166136261;
@@ -99,6 +103,25 @@ function OpenSpeakMobileApp() {
         (await bridgeRef.current?.connect(cfg, apiKey, ctx)) ?? null,
       disconnect: () => bridgeRef.current?.disconnect(),
       setMuted: muted => bridgeRef.current?.setMuted(muted),
+      setVoiceInputMode: mode => {
+        const snap = controller.getSnapshot();
+        const resolvedVoice =
+          snap.chat.activeVoice ||
+          resolveVoiceForLanguage(snap.chat.learningLanguage, snap.config);
+        bridgeRef.current?.setVoiceInputMode(
+          mode,
+          snap.config,
+          {
+            learningLanguage: snap.chat.learningLanguage,
+            memory: snap.chat.memory,
+            scene: snap.chat.scene,
+            recentMessages: snap.chat.messages.slice(-6),
+            voiceOverride: snap.chat.activeVoice,
+            voiceInputMode: mode,
+          },
+          resolvedVoice,
+        );
+      },
       beginPttTurn: () => bridgeRef.current?.startPushToTalk(),
       endPttTurn: () => bridgeRef.current?.stopPushToTalk(),
       updateInstructions: (lang, memory, scene, pedagogy) =>
@@ -107,6 +130,8 @@ function OpenSpeakMobileApp() {
       sendSceneItemTapCue: item => bridgeRef.current?.notifySceneItemTapped(item),
       sendBriefingDiscussionCue: briefing =>
         bridgeRef.current?.sendBriefingDiscussionCue(briefing),
+      sendWelcomeGreetingCue: (lang, cefr) =>
+        bridgeRef.current?.sendWelcomeGreetingCue(lang, cefr),
       deleteConversationItem: itemId => bridgeRef.current?.deleteItems([itemId]),
       startAmbient: async (cfg, apiKey) =>
         (await bridgeRef.current?.startAmbient(cfg, apiKey)) ?? false,
@@ -166,7 +191,7 @@ function OpenSpeakMobileApp() {
     return () => sub.remove();
   }, [controller]);
 
-  // Support magic-link deep-link return (?auth_token=<jwt>) on iOS/Android
+  // Support magic-link / Bouncer deep-link return (?auth_token=<jwt>) on iOS/Android
   useEffect(() => {
     if (!ENV.tokenServerUrl) {
       return;
@@ -195,6 +220,7 @@ function OpenSpeakMobileApp() {
   }, [controller]);
 
   const {
+    hydrated,
     config,
     storedApiKey,
     effectiveApiKey,
@@ -229,10 +255,21 @@ function OpenSpeakMobileApp() {
       return 'listening';
     }
     if (connectionState === 'connected') {
-      return isAssistantSpeaking ? 'speaking' : 'listening';
+      if (isAssistantSpeaking) {
+        return 'speaking';
+      }
+      return voiceInputMode === 'ptt' ? (isPttPressed ? 'listening' : 'idle') : 'listening';
     }
     return 'idle';
-  }, [connectionState, isAssistantSpeaking, isDesigningScene, isGeneratingBriefing, sessionMode]);
+  }, [
+    connectionState,
+    isAssistantSpeaking,
+    isDesigningScene,
+    isGeneratingBriefing,
+    isPttPressed,
+    sessionMode,
+    voiceInputMode,
+  ]);
 
   const activeLevel = isAssistantSpeaking ? speakerLevel : micLevel;
 
@@ -241,12 +278,24 @@ function OpenSpeakMobileApp() {
     if (!clean) {
       return;
     }
-    if (sessionMode === 'ambient') {
+    if (sessionMode === 'ambient' || chat.ambient.utterances.length > 0) {
       void controller.askAmbient(clean);
       return;
     }
     bridgeRef.current?.sendTextMessage(clean);
   };
+
+  const accountButtonLabel = authUser
+    ? authUser.email.startsWith('usr_')
+      ? 'Account'
+      : authUser.email.split('@')[0] || 'Account'
+    : !hasCredentials
+      ? 'Sign In'
+      : 'Settings';
+
+  const showAuthGate = hydrated && Boolean(config.tokenServerUrl) && !authUser;
+  const showOnboarding =
+    hydrated && hasCredentials && !chat.learningLanguage && chat.messages.length === 0;
 
   return (
     <SafeAreaView style={styles.root}>
@@ -269,167 +318,198 @@ function OpenSpeakMobileApp() {
         onError={msg => controller.handleTransportError(msg)}
       />
 
-      <KeyboardAvoidingView
-        style={styles.flex}
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-      >
-        <View style={styles.header}>
-          <View style={styles.headerInner}>
-            <View style={styles.brandRow}>
-              <VoiceBuddy mood={buddyMood} level={activeLevel} size={32} />
-              <Text style={styles.brand}>OpenSpeak</Text>
-              {chat.learningLanguage ? (
-                <Pressable
-                  onPress={() => setShowSettings(true)}
-                  style={({ pressed }) => [styles.langSticker, pressed && styles.langStickerPressed]}
-                >
-                  <Text numberOfLines={1} style={styles.langStickerText}>
-                    ✦ {chat.learningLanguage}
-                    {activeProficiency ? ` · ${activeProficiency.cefr}` : ''}
-                  </Text>
-                </Pressable>
-              ) : null}
-              {sessionMode === 'ambient' ? (
-                <View style={styles.ambientSticker}>
-                  <Text style={styles.ambientStickerText}>Ambient</Text>
-                </View>
-              ) : null}
-            </View>
-
-            <View style={styles.headerActions}>
-              {chat.learningLanguage ? (
-                <Pressable
-                  disabled={isGeneratingBriefing}
-                  onPress={() => void controller.generateBriefing()}
-                  style={({ pressed }) => [
-                    styles.storyBtn,
-                    isGeneratingBriefing && styles.btnDisabled,
-                    pressed && styles.settingsBtnPressed,
-                  ]}
-                >
-                  <View style={styles.storyBtnInner}>
-                    <HeadphonesIcon size={13} color={theme.ink} />
-                    {isGeneratingBriefing ? (
-                      <LoadingDotsIcon size={12} color={theme.ink} />
-                    ) : (
-                      <Text style={styles.storyBtnText}>Story</Text>
-                    )}
-                  </View>
-                </Pressable>
-              ) : null}
-
-              <Pressable
-                onPress={() => setShowSettings(true)}
-                style={({ pressed }) => [styles.settingsBtn, pressed && styles.settingsBtnPressed]}
-              >
-                <Text style={styles.settingsBtnText}>Settings</Text>
-              </Pressable>
-            </View>
-          </View>
-        </View>
-
-        {errorMessage ? (
-          <View style={styles.noticeRow}>
+      {showAuthGate ? (
+        <View style={styles.authGate}>
+          <Image source={APP_ICON} style={styles.authGateLogo} />
+          <Text style={styles.authGateTitle}>OpenSpeak</Text>
+          <Text style={styles.authGateSub}>
+            Your playful real-time voice language tutor. Sign in to start speaking.
+          </Text>
+          {errorMessage ? (
             <View style={styles.errorPill}>
               <Text style={styles.errorText}>{errorMessage}</Text>
               <Pressable onPress={() => controller.dismissError()} hitSlop={8}>
                 <Text style={styles.errorDismiss}>✕</Text>
               </Pressable>
             </View>
-          </View>
-        ) : null}
+          ) : null}
+          <Pressable
+            onPress={() => setShowSettings(true)}
+            style={({ pressed }) => [styles.authGateBtn, pressed && styles.settingsBtnPressed]}
+          >
+            <Text style={styles.authGateBtnText}>Sign in with Bouncer</Text>
+          </Pressable>
+        </View>
+      ) : (
+        <KeyboardAvoidingView
+          style={styles.flex}
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        >
+          <View style={styles.header}>
+            <View style={styles.headerInner}>
+              <View style={styles.brandRow}>
+                <Image source={APP_ICON} style={styles.brandLogo} />
+                <Text style={styles.brand}>OpenSpeak</Text>
+                {chat.learningLanguage ? (
+                  <Pressable
+                    onPress={() => setShowSettings(true)}
+                    style={({ pressed }) => [
+                      styles.langSticker,
+                      sessionMode === 'ambient'
+                        ? styles.langStickerAmbient
+                        : connectionState === 'connected'
+                          ? styles.langStickerLive
+                          : null,
+                      pressed && styles.langStickerPressed,
+                    ]}
+                  >
+                    <Text numberOfLines={1} style={styles.langStickerText}>
+                      {chat.learningLanguage}
+                      {activeProficiency ? ` · ${activeProficiency.cefr}` : ''}
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
 
-        <ChatView
-          messages={chat.messages}
-          connectionState={connectionState}
-          sessionMode={sessionMode}
-          learningLanguage={chat.learningLanguage}
-          hasCredentials={hasCredentials}
-          buddyMood={buddyMood}
-          activeLevel={activeLevel}
-          freshSessionGapMs={config.freshSessionGapMs}
-          sessionNow={sessionNow}
-          voiceInputMode={voiceInputMode}
-          isPttPressed={isPttPressed}
-          speakingMessageId={speakingMessageId}
-          loadingAudioMessageId={loadingAudioMessageId}
-          briefingId={chat.activeBriefing?.id ?? null}
-          briefingCreatedAt={chat.activeBriefing?.createdAt ?? null}
-          briefingNode={
-            chat.activeBriefing ? (
-              <MobileBriefingCard
-                briefing={chat.activeBriefing}
-                config={config}
-                apiKey={effectiveApiKey}
-                onListened={b => controller.markBriefingListened(b.id)}
+              <Pressable
+                onPress={() => setShowSettings(true)}
+                style={({ pressed }) => [
+                  styles.settingsBtn,
+                  !hasCredentials && styles.settingsBtnHighlight,
+                  pressed && styles.settingsBtnPressed,
+                ]}
+              >
+                <Text numberOfLines={1} style={styles.settingsBtnText}>
+                  {accountButtonLabel}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+
+          {errorMessage ? (
+            <View style={styles.noticeRow}>
+              <View style={styles.errorPill}>
+                <Text style={styles.errorText}>{errorMessage}</Text>
+                <Pressable onPress={() => controller.dismissError()} hitSlop={8}>
+                  <Text style={styles.errorDismiss}>✕</Text>
+                </Pressable>
+              </View>
+            </View>
+          ) : null}
+
+          {showOnboarding ? (
+            <OnboardingStage
+              buddyMood={buddyMood}
+              activeLevel={activeLevel}
+              busy={connectionState === 'connecting'}
+              onComplete={(lang, cefr) => void controller.completeOnboarding(lang, cefr)}
+            />
+          ) : (
+            <>
+              <ChatView
+                messages={chat.messages}
+                connectionState={connectionState}
+                sessionMode={sessionMode}
+                learningLanguage={chat.learningLanguage}
+                hasCredentials={hasCredentials}
+                buddyMood={buddyMood}
+                activeLevel={activeLevel}
+                freshSessionGapMs={config.freshSessionGapMs}
+                sessionNow={sessionNow}
+                voiceInputMode={voiceInputMode}
+                isPttPressed={isPttPressed}
                 speakingMessageId={speakingMessageId}
                 loadingAudioMessageId={loadingAudioMessageId}
-                onSpeakPhrase={(id, text, lang) => {
+                briefingId={chat.activeBriefing?.id ?? null}
+                briefingCreatedAt={chat.activeBriefing?.createdAt ?? null}
+                briefingNode={
+                  chat.activeBriefing ? (
+                    <MobileBriefingCard
+                      briefing={chat.activeBriefing}
+                      config={config}
+                      apiKey={effectiveApiKey}
+                      onListened={b => controller.markBriefingListened(b.id)}
+                      speakingMessageId={speakingMessageId}
+                      loadingAudioMessageId={loadingAudioMessageId}
+                      onSpeakPhrase={(id, text, lang) => {
+                        void controller.speakText(id, text, lang);
+                      }}
+                      onPhraseHold={(seg, phrase) =>
+                        controller.capturePhraseFromBriefing(seg, phrase)
+                      }
+                      onDiscuss={b => void controller.discussBriefing(b)}
+                    />
+                  ) : null
+                }
+                sceneId={chat.scene?.id ?? null}
+                sceneCreatedAt={chat.scene?.createdAt ?? null}
+                sceneNode={
+                  chat.scene ? (
+                    <SceneStage
+                      scene={chat.scene}
+                      onSelectItem={item => controller.selectSceneItem(item)}
+                    />
+                  ) : null
+                }
+                statusBanner={
+                  isGeneratingBriefing
+                    ? 'Crafting your story…'
+                    : isDesigningScene
+                      ? 'Designing interactive scene…'
+                      : null
+                }
+                onSpeakTranslation={(id, text, lang) => {
                   void controller.speakText(id, text, lang);
                 }}
-                onPhraseHold={(seg, phrase) => controller.capturePhraseFromBriefing(seg, phrase)}
-                onDiscuss={b => void controller.discussBriefing(b)}
+                onRequestPhraseMap={msg => controller.requestPhraseMap(msg)}
+                onPhraseHold={(msg, seg) => controller.capturePhraseFromChat(msg, seg)}
               />
-            ) : null
-          }
-          sceneId={chat.scene?.id ?? null}
-          sceneCreatedAt={chat.scene?.createdAt ?? null}
-          sceneNode={
-            chat.scene ? (
-              <SceneStage
-                scene={chat.scene}
-                onSelectItem={item => controller.selectSceneItem(item)}
-              />
-            ) : null
-          }
-          statusBanner={
-            isGeneratingBriefing
-              ? 'Crafting your i+1 listening story…'
-              : isDesigningScene
-                ? `Designing your scene with ${config.sceneDesignerModel}…`
-                : null
-          }
-          onSpeakTranslation={(id, text, lang) => {
-            void controller.speakText(id, text, lang);
-          }}
-          onRequestPhraseMap={msg => controller.requestPhraseMap(msg)}
-          onPhraseHold={(msg, seg) => controller.capturePhraseFromChat(msg, seg)}
-        />
 
-        <VoiceBar
-          connectionState={connectionState}
-          sessionMode={sessionMode}
-          isMuted={isMuted}
-          micLevel={micLevel}
-          speakerLevel={speakerLevel}
-          isAssistantSpeaking={isAssistantSpeaking}
-          isAskingAmbient={isAskingAmbient}
-          voiceInputMode={voiceInputMode}
-          isPttPressed={isPttPressed}
-          onPttStart={() => {
-            if (!controller.startPtt()) {
-              setShowSettings(true);
-            }
-          }}
-          onPttStop={() => controller.stopPtt()}
-          onToggleTalk={() => {
-            if (!hasCredentials) {
-              setShowSettings(true);
-              return;
-            }
-            void controller.toggleTalk();
-          }}
-          onToggleAmbient={() => {
-            if (!hasCredentials) {
-              setShowSettings(true);
-              return;
-            }
-            void controller.toggleAmbient();
-          }}
-          onToggleMute={() => controller.toggleMute()}
-          onSendText={handleSendText}
-        />
-      </KeyboardAvoidingView>
+              <VoiceBar
+                connectionState={connectionState}
+                sessionMode={sessionMode}
+                hasCredentials={hasCredentials}
+                isMuted={isMuted}
+                micLevel={micLevel}
+                speakerLevel={speakerLevel}
+                isAssistantSpeaking={isAssistantSpeaking}
+                isAskingAmbient={isAskingAmbient}
+                hasAmbientHistory={chat.ambient.utterances.length > 0}
+                voiceInputMode={voiceInputMode}
+                isPttPressed={isPttPressed}
+                canGenerateStory={Boolean(
+                  chat.learningLanguage && authUser && config.tokenServerUrl,
+                )}
+                hasActiveBriefing={Boolean(chat.activeBriefing)}
+                isGeneratingBriefing={isGeneratingBriefing}
+                onGenerateBriefing={() => void controller.generateBriefing()}
+                onPttStart={() => {
+                  if (!controller.startPtt()) {
+                    setShowSettings(true);
+                  }
+                }}
+                onPttStop={() => controller.stopPtt()}
+                onToggleTalk={() => {
+                  if (!hasCredentials) {
+                    setShowSettings(true);
+                    return;
+                  }
+                  void controller.toggleTalk();
+                }}
+                onToggleAmbient={() => {
+                  if (!hasCredentials) {
+                    setShowSettings(true);
+                    return;
+                  }
+                  void controller.toggleAmbient();
+                }}
+                onToggleMute={() => controller.toggleMute()}
+                onSendText={handleSendText}
+              />
+            </>
+          )}
+        </KeyboardAvoidingView>
+      )}
 
       {showSettings ? (
         <SettingsModal
@@ -437,6 +517,8 @@ function OpenSpeakMobileApp() {
           chat={chat}
           isCompressing={isCompressing}
           authUser={authUser}
+          voiceInputMode={voiceInputMode}
+          onChangeVoiceInputMode={mode => controller.setVoiceInputMode(mode)}
           onSignedIn={(token, user) => {
             controller.handleSignedIn(token, user);
             setShowSettings(false);
@@ -465,9 +547,57 @@ export default function App() {
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: theme.bg },
   flex: { flex: 1 },
+  authGate: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 28,
+    gap: 14,
+  },
+  authGateLogo: {
+    width: 78,
+    height: 78,
+    borderRadius: 22,
+    borderWidth: 2.5,
+    borderColor: theme.ink,
+  },
+  authGateTitle: {
+    fontFamily: fonts.display,
+    fontSize: 28,
+    fontWeight: '800',
+    color: theme.ink,
+    letterSpacing: -0.6,
+  },
+  authGateSub: {
+    fontFamily: fonts.body,
+    fontSize: 15,
+    color: theme.inkSoft,
+    textAlign: 'center',
+    lineHeight: 21,
+    maxWidth: 300,
+  },
+  authGateBtn: {
+    marginTop: 8,
+    width: '100%',
+    maxWidth: 300,
+    paddingVertical: 15,
+    paddingHorizontal: 22,
+    borderRadius: 999,
+    backgroundColor: theme.coral,
+    borderWidth: 2.5,
+    borderBottomWidth: 5,
+    borderColor: theme.ink,
+    alignItems: 'center',
+  },
+  authGateBtnText: {
+    fontFamily: fonts.display,
+    fontSize: 16,
+    fontWeight: '800',
+    color: '#FFFFFF',
+  },
   header: {
     paddingHorizontal: 14,
-    paddingVertical: 11,
+    paddingVertical: 10,
     alignItems: 'center',
     borderBottomWidth: 2,
     borderBottomColor: theme.ink,
@@ -481,84 +611,68 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: 8,
   },
-  brandRow: { flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1, minWidth: 0 },
-  headerActions: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  brandRow: { flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1, minWidth: 0 },
+  brandLogo: {
+    width: 28,
+    height: 28,
+    borderRadius: 8,
+    borderWidth: 1.5,
+    borderColor: theme.ink,
+  },
   brand: {
     fontFamily: fonts.display,
-    fontSize: 16,
+    fontSize: 17,
     fontWeight: '800',
     color: theme.ink,
     letterSpacing: -0.4,
   },
   langSticker: {
-    paddingHorizontal: 9,
-    paddingVertical: 3.5,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
     borderRadius: 999,
     backgroundColor: theme.sun,
     borderWidth: 2,
     borderBottomWidth: 3,
     borderColor: theme.ink,
-    transform: [{ rotate: '-2deg' }],
     flexShrink: 1,
+  },
+  langStickerLive: {
+    backgroundColor: theme.mintSoft,
+  },
+  langStickerAmbient: {
+    backgroundColor: theme.cobaltSoft,
   },
   langStickerPressed: {
     borderBottomWidth: 2,
-    transform: [{ rotate: '-2deg' }, { translateY: 1 }],
+    transform: [{ translateY: 1 }],
   },
   langStickerText: {
     fontFamily: fonts.display,
-    fontSize: 11,
-    fontWeight: '800',
-    color: theme.ink,
-  },
-  storyBtn: {
-    paddingHorizontal: 10,
-    paddingVertical: 5.5,
-    borderRadius: 999,
-    backgroundColor: theme.cobaltSoft,
-    borderWidth: 2,
-    borderBottomWidth: 3.5,
-    borderColor: theme.ink,
-  },
-  storyBtnInner: { flexDirection: 'row', alignItems: 'center', gap: 5 },
-  storyBtnText: {
-    fontFamily: fonts.display,
-    fontSize: 11,
-    fontWeight: '800',
-    color: theme.ink,
-  },
-  btnDisabled: { opacity: 0.55 },
-  ambientSticker: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 999,
-    backgroundColor: theme.mintSoft,
-    borderWidth: 1.5,
-    borderColor: theme.ink,
-  },
-  ambientStickerText: {
-    fontFamily: fonts.display,
-    fontSize: 10.5,
+    fontSize: 12,
     fontWeight: '800',
     color: theme.ink,
   },
   settingsBtn: {
-    paddingHorizontal: 10,
-    paddingVertical: 5.5,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
     borderRadius: 999,
     backgroundColor: theme.surfaceTint,
     borderWidth: 2,
     borderBottomWidth: 3.5,
     borderColor: theme.ink,
+    maxWidth: 130,
+  },
+  settingsBtnHighlight: {
+    backgroundColor: theme.sun,
   },
   settingsBtnPressed: { borderBottomWidth: 2, transform: [{ translateY: 1.5 }] },
   settingsBtnText: {
     fontFamily: fonts.display,
-    fontSize: 11,
-    fontWeight: '700',
+    fontSize: 12,
+    fontWeight: '800',
     color: theme.ink,
   },
-  noticeRow: { paddingHorizontal: 18, paddingTop: 10, alignItems: 'center' },
+  noticeRow: { paddingHorizontal: 16, paddingTop: 10, alignItems: 'center' },
   errorPill: {
     flexDirection: 'row',
     alignItems: 'center',

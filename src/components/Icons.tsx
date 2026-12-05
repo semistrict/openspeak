@@ -250,6 +250,64 @@ export function CloseIcon({ size = 11, color = '#1C1917' }: IconProps) {
   );
 }
 
+export function MicIcon({ size = 16, color = '#1C1917' }: IconProps) {
+  const stroke = Math.max(1.8, Math.round(size * 0.12));
+  const capsuleW = Math.round(size * 0.36);
+  const capsuleH = Math.round(size * 0.52);
+  const cupW = Math.round(size * 0.66);
+  const cupH = Math.round(size * 0.38);
+  return (
+    <View style={[styles.center, { width: size, height: size }]}>
+      <View
+        style={{
+          width: capsuleW,
+          height: capsuleH,
+          borderRadius: capsuleW / 2,
+          backgroundColor: color,
+          marginBottom: -Math.round(size * 0.14),
+        }}
+      />
+      <View
+        style={{
+          width: cupW,
+          height: cupH,
+          borderBottomLeftRadius: cupW / 2,
+          borderBottomRightRadius: cupW / 2,
+          borderWidth: stroke,
+          borderTopWidth: 0,
+          borderColor: color,
+        }}
+      />
+      <View
+        style={{
+          width: stroke,
+          height: Math.round(size * 0.16),
+          backgroundColor: color,
+        }}
+      />
+    </View>
+  );
+}
+
+export function MicOffIcon({ size = 16, color = '#1C1917' }: IconProps) {
+  const stroke = Math.max(2, Math.round(size * 0.13));
+  return (
+    <View style={[styles.center, { width: size, height: size }]}>
+      <MicIcon size={size} color={color} />
+      <View
+        style={{
+          position: 'absolute',
+          width: size * 1.05,
+          height: stroke,
+          borderRadius: stroke / 2,
+          backgroundColor: color,
+          transform: [{ rotate: '-45deg' }],
+        }}
+      />
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
   center: {
     alignItems: 'center',

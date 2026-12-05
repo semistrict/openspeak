@@ -1,5 +1,69 @@
 import { newHttpBatchRpcSession, newWebSocketRpcSession, type RpcPromise } from 'capnweb';
 import type { ModelEnvConfig } from '../config/env';
+
+/**
+ * Ensures browser globals referenced by capnweb (`WritableStream`, `ReadableStream`,
+ * `structuredClone`, `TextEncoder`, `TextDecoder`) exist on React Native Hermes.
+ */
+function ensureCapnWebRuntimeGlobals(): void {
+  const g = globalThis as Record<string, unknown>;
+  if (typeof g.WritableStream === 'undefined') {
+    g.WritableStream = class WritableStreamPolyfill {};
+  }
+  if (typeof g.ReadableStream === 'undefined') {
+    g.ReadableStream = class ReadableStreamPolyfill {};
+  }
+  if (typeof g.structuredClone !== 'function') {
+    const clone = <T>(val: T): T => {
+      if (val === null || typeof val !== 'object') {
+        return val;
+      }
+      if (val instanceof Uint8Array) {
+        return new Uint8Array(val) as unknown as T;
+      }
+      if (val instanceof Date) {
+        return new Date(val.getTime()) as unknown as T;
+      }
+      if (Array.isArray(val)) {
+        return val.map(item => clone(item)) as unknown as T;
+      }
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+        out[k] = clone(v);
+      }
+      return out as T;
+    };
+    g.structuredClone = clone;
+  }
+  if (typeof g.TextEncoder === 'undefined') {
+    g.TextEncoder = class TextEncoderPolyfill {
+      encode(input = ''): Uint8Array {
+        const bytes: number[] = [];
+        for (let i = 0; i < input.length; i += 1) {
+          const code = input.charCodeAt(i);
+          bytes.push(code < 0x80 ? code : 0x3f);
+        }
+        return new Uint8Array(bytes);
+      }
+    };
+  }
+  if (typeof g.TextDecoder === 'undefined') {
+    g.TextDecoder = class TextDecoderPolyfill {
+      decode(input?: Uint8Array): string {
+        if (!input) {
+          return '';
+        }
+        let out = '';
+        for (let i = 0; i < input.length; i += 1) {
+          out += String.fromCharCode(input[i] ?? 0);
+        }
+        return out;
+      }
+    };
+  }
+}
+
+ensureCapnWebRuntimeGlobals();
 import type {
   AmbientUtterance,
   CefrLevel,

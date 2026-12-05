@@ -33,6 +33,7 @@ import {
   type ChatState,
   type CorrectionStyle,
   type LearnerProfilePatch,
+  type VoiceInputMode,
 } from '../types';
 
 const QUICK_CEFR_LEVELS: readonly CefrLevel[] = ['A1', 'A2', 'B1', 'B2', 'C1'];
@@ -57,6 +58,8 @@ interface SettingsModalProps {
   isCompressing: boolean;
   authUser?: AuthUser | null;
   authRedirectUri?: string;
+  voiceInputMode?: VoiceInputMode;
+  onChangeVoiceInputMode?: (mode: VoiceInputMode) => void;
   onSignedIn?: (token: string, user: AuthUser) => void;
   onSignOut?: () => void;
   onSaveApiKey: (nextApiKey: string) => void;
@@ -73,6 +76,8 @@ export function SettingsModal({
   isCompressing,
   authUser,
   authRedirectUri,
+  voiceInputMode = 'ptt',
+  onChangeVoiceInputMode,
   onSignedIn,
   onSignOut,
   onSaveApiKey,
@@ -84,6 +89,7 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const [draftKey, setDraftKey] = useState(apiKey);
   const [showKey, setShowKey] = useState(apiKey.trim().length === 0);
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const [pasteNote, setPasteNote] = useState<string | null>(null);
 
   // Learner profile draft state
@@ -389,7 +395,7 @@ export function SettingsModal({
   const innerContent = (
     <View style={isNativeSheet ? styles.sheetRoot : styles.card}>
       <View style={styles.header}>
-        <Text style={styles.title}>Settings</Text>
+        <Text style={styles.title}>Account & Settings</Text>
         <Pressable onPress={onClose} style={styles.closeBtn} hitSlop={10}>
           <Text style={styles.closeText}>✕</Text>
         </Pressable>
@@ -423,11 +429,25 @@ export function SettingsModal({
 
               {authUser ? (
                 <>
-                  <View style={styles.envRow}>
-                    <Text style={styles.envKey}>Signed in</Text>
-                    <Text style={styles.envVal}>{authUser.email}</Text>
-                  </View>
-                  <View style={styles.actionRow}>
+                  <View style={styles.accountHeroRow}>
+                    <View style={styles.accountAvatar}>
+                      <Text style={styles.accountAvatarText}>
+                        {(authUser.email.startsWith('usr_')
+                          ? 'B'
+                          : authUser.email.trim()[0] || 'U'
+                        ).toUpperCase()}
+                      </Text>
+                    </View>
+                    <View style={styles.flex}>
+                      <Text style={styles.accountHeroTitle} numberOfLines={1}>
+                        {authUser.email.startsWith('usr_') ? 'Bouncer Account' : authUser.email}
+                      </Text>
+                      <Text style={styles.accountHeroMeta}>
+                        {authUser.provider === 'bouncer' ? 'Signed in with Bouncer' : 'Signed in'}
+                        {' · '}
+                        {authUser.role}
+                      </Text>
+                    </View>
                     <Pressable
                       onPress={() => onSignOut?.()}
                       style={({ pressed }) => [styles.actionBtn, pressed && styles.btnPressed]}
@@ -841,7 +861,53 @@ export function SettingsModal({
             ) : null}
           </View>
 
-          <View style={styles.section}>
+          {onChangeVoiceInputMode ? (
+            <View style={styles.envCard}>
+              <View style={styles.cardHeaderRow}>
+                <Text style={styles.envCardTitle}>Voice Input</Text>
+                <View style={styles.envBadge}>
+                  <Text style={styles.envBadgeText}>
+                    {voiceInputMode === 'ptt' ? 'Hold to Talk' : 'Hands-Free'}
+                  </Text>
+                </View>
+              </View>
+              <View style={styles.pillRow}>
+                <Pressable
+                  onPress={() => onChangeVoiceInputMode('ptt')}
+                  style={({ pressed }) => [
+                    styles.choicePill,
+                    voiceInputMode === 'ptt' && styles.choicePillSelected,
+                    pressed && styles.btnPressed,
+                  ]}
+                >
+                  <Text style={styles.choicePillText}>Hold to Talk</Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => onChangeVoiceInputMode('vad')}
+                  style={({ pressed }) => [
+                    styles.choicePill,
+                    voiceInputMode === 'vad' && styles.choicePillSelected,
+                    pressed && styles.btnPressed,
+                  ]}
+                >
+                  <Text style={styles.choicePillText}>Hands-Free</Text>
+                </Pressable>
+              </View>
+            </View>
+          ) : null}
+
+          <Pressable
+            onPress={() => setShowAdvanced(prev => !prev)}
+            style={({ pressed }) => [styles.advancedToggle, pressed && styles.btnPressed]}
+          >
+            <Text style={styles.advancedToggleText}>
+              {showAdvanced ? 'Hide Advanced & Diagnostics ▲' : 'Advanced & Diagnostics ▼'}
+            </Text>
+          </Pressable>
+
+          {showAdvanced ? (
+            <>
+              <View style={styles.section}>
             <View style={styles.labelRow}>
               <Text style={styles.label}>OpenAI API Key</Text>
               {hasEnvKey ? (
@@ -952,13 +1018,15 @@ export function SettingsModal({
               <Text style={styles.envKey}>Transcription</Text>
               <Text style={styles.envVal}>{ENV.transcriptionModel}</Text>
             </View>
-            <View style={styles.envRow}>
-              <Text style={styles.envKey}>Noise / VAD</Text>
-              <Text style={styles.envVal}>
-                {ENV.noiseReduction} · {ENV.turnDetection} ({ENV.vadThreshold})
-              </Text>
-            </View>
-          </View>
+                <View style={styles.envRow}>
+                  <Text style={styles.envKey}>Noise / VAD</Text>
+                  <Text style={styles.envVal}>
+                    {ENV.noiseReduction} · {ENV.turnDetection} ({ENV.vadThreshold})
+                  </Text>
+                </View>
+              </View>
+            </>
+          ) : null}
         </ScrollView>
 
         <View style={styles.footer}>
@@ -1005,6 +1073,53 @@ export function SettingsModal({
 const styles = StyleSheet.create({
   flex: {
     flex: 1,
+  },
+  accountHeroRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  accountAvatar: {
+    width: 38,
+    height: 38,
+    borderRadius: 999,
+    backgroundColor: theme.sun,
+    borderWidth: 2,
+    borderColor: theme.ink,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  accountAvatarText: {
+    fontFamily: fonts.display,
+    fontSize: 16,
+    fontWeight: '800',
+    color: theme.ink,
+  },
+  accountHeroTitle: {
+    fontFamily: fonts.display,
+    fontSize: 14,
+    fontWeight: '800',
+    color: theme.ink,
+  },
+  accountHeroMeta: {
+    fontFamily: fonts.body,
+    fontSize: 11.5,
+    color: theme.inkSoft,
+  },
+  advancedToggle: {
+    paddingVertical: 11,
+    paddingHorizontal: 14,
+    borderRadius: 14,
+    backgroundColor: theme.surfaceTint,
+    borderWidth: 2,
+    borderColor: theme.ink,
+    alignItems: 'center',
+  },
+  advancedToggleText: {
+    fontFamily: fonts.display,
+    fontSize: 12.5,
+    fontWeight: '800',
+    color: theme.ink,
   },
   sheetRoot: {
     flex: 1,

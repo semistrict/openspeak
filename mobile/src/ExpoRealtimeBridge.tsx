@@ -17,6 +17,7 @@ import {
   parseToolCallEvent,
   REALTIME_TOOLS,
   resolveVoiceForLanguage,
+  type CefrLevel,
   type ChatMessage,
   type ConnectionState,
   type ConversationMemory,
@@ -65,6 +66,7 @@ export interface ExpoRealtimeHandle {
   sendToolOutput(callId: string, output: Record<string, unknown>, triggerResponse?: boolean): void;
   notifySceneItemTapped(item: SceneItem): void;
   sendBriefingDiscussionCue(briefing: ListeningBriefing): void;
+  sendWelcomeGreetingCue(language: string, cefr: CefrLevel): void;
 }
 
 interface ExpoRealtimeBridgeProps {
@@ -83,7 +85,9 @@ interface ClientSecretResponse {
 }
 
 type BridgeMessage =
+  | { kind: 'ready' }
   | { kind: 'state'; state: ConnectionState }
+  | { kind: 'sdpOffer'; requestId: number; sdp: string }
   | { kind: 'event'; raw: string }
   | { kind: 'ambientTranscript'; text: string }
   | { kind: 'levels'; mic: number; speaker: number; speaking: boolean }
@@ -426,22 +430,32 @@ const WEBRTC_BRIDGE_HTML = `<!doctype html>
       var offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
 
-      var sdpRes = await fetch(cfg.callsUrl, {
-        method: 'POST',
-        headers: {
-          Authorization: 'Bearer ' + cfg.token,
-          'Content-Type': 'application/sdp'
-        },
-        body: offer.sdp
-      });
+      // Perform the SDP POST natively in React Native (avoids WKWebView CORS / Load failed quirks)
+      window.__OPENSPEAK_SDP_REQ_ID__ = (window.__OPENSPEAK_SDP_REQ_ID__ || 0) + 1;
+      var reqId = window.__OPENSPEAK_SDP_REQ_ID__;
+      window.__OPENSPEAK_PENDING_SDP__ = { reqId: reqId, pc: pc };
+      post({ kind: 'sdpOffer', requestId: reqId, sdp: offer.sdp });
+    } catch (err) {
+      cleanup();
+      post({ kind: 'error', message: (err && err.message) ? err.message : String(err) });
+      post({ kind: 'state', state: 'error' });
+    }
+  }
 
-      if (!sdpRes.ok) {
-        var errText = await sdpRes.text();
-        throw new Error('OpenAI WebRTC failed (' + sdpRes.status + '): ' + (errText || sdpRes.statusText));
-      }
-
-      var answerSdp = await sdpRes.text();
-      await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+  async function applySdpAnswer(cmd) {
+    var pending = window.__OPENSPEAK_PENDING_SDP__;
+    if (!pending || pending.reqId !== cmd.requestId || pending.pc !== pc || !pc) {
+      return;
+    }
+    window.__OPENSPEAK_PENDING_SDP__ = null;
+    if (cmd.error) {
+      cleanup();
+      post({ kind: 'error', message: cmd.error });
+      post({ kind: 'state', state: 'error' });
+      return;
+    }
+    try {
+      await pc.setRemoteDescription({ type: 'answer', sdp: cmd.sdp });
     } catch (err) {
       cleanup();
       post({ kind: 'error', message: (err && err.message) ? err.message : String(err) });
@@ -453,6 +467,8 @@ const WEBRTC_BRIDGE_HTML = `<!doctype html>
     if (!cmd || !cmd.type) return;
     if (cmd.type === 'connect') {
       connect(cmd);
+    } else if (cmd.type === 'sdpAnswer') {
+      applySdpAnswer(cmd);
     } else if (cmd.type === 'disconnect') {
       cleanup();
       post({ kind: 'state', state: 'disconnected' });
@@ -510,6 +526,7 @@ const WEBRTC_BRIDGE_HTML = `<!doctype html>
       sendDc(cmd.payload);
     }
   };
+  post({ kind: 'ready' });
 })();
 </script>
 </body>
@@ -662,8 +679,28 @@ export const ExpoRealtimeBridge = forwardRef<ExpoRealtimeHandle, ExpoRealtimeBri
     ref,
   ) {
     const webViewRef = useRef<WebView>(null);
+    const webViewReadyRef = useRef(false);
+    const pendingCmdsRef = useRef<Array<Record<string, unknown>>>([]);
+    const activeCallAuthRef = useRef<{ callsUrl: string; token: string } | null>(null);
+
+    const flushPendingCmds = () => {
+      if (!webViewReadyRef.current || pendingCmdsRef.current.length === 0) {
+        return;
+      }
+      const queued = pendingCmdsRef.current.splice(0, pendingCmdsRef.current.length);
+      for (const cmd of queued) {
+        const serialized = JSON.stringify(cmd);
+        webViewRef.current?.injectJavaScript(
+          `window.__OPENSPEAK_CMD__ && window.__OPENSPEAK_CMD__(${serialized}); true;`,
+        );
+      }
+    };
 
     const dispatchToWebView = (cmd: Record<string, unknown>) => {
+      if (!webViewReadyRef.current) {
+        pendingCmdsRef.current.push(cmd);
+        return;
+      }
       const serialized = JSON.stringify(cmd);
       webViewRef.current?.injectJavaScript(
         `window.__OPENSPEAK_CMD__ && window.__OPENSPEAK_CMD__(${serialized}); true;`,
@@ -696,6 +733,7 @@ export const ExpoRealtimeBridge = forwardRef<ExpoRealtimeHandle, ExpoRealtimeBri
           const sessionUpdate = buildWebRtcSessionUpdate(config, context, resolvedVoice);
           const hydrationEvents = buildHydrationEvents(context.recentMessages);
           const callsUrl = `${config.apiBaseUrl}/realtime/calls`;
+          activeCallAuthRef.current = { callsUrl, token };
 
           dispatchToWebView({
             type: 'connect',
@@ -878,11 +916,77 @@ export const ExpoRealtimeBridge = forwardRef<ExpoRealtimeHandle, ExpoRealtimeBri
         });
         dispatchToWebView({ type: 'send', payload: { type: 'response.create' } });
       },
+
+      sendWelcomeGreetingCue(language, cefr) {
+        const prompt = `[Onboarding complete: the learner chose ${language} at level ${cefr}. Give a short, warm 1-2 sentence welcome greeting in ${language} matched to ${cefr} and ask an easy opening question.]`;
+        dispatchToWebView({
+          type: 'send',
+          payload: {
+            type: 'conversation.item.create',
+            item: {
+              type: 'message',
+              role: 'user',
+              content: [{ type: 'input_text', text: prompt }],
+            },
+          },
+        });
+        dispatchToWebView({ type: 'send', payload: { type: 'response.create' } });
+      },
     }));
 
     const handleMessage = (event: WebViewMessageEvent) => {
       try {
         const msg = JSON.parse(event.nativeEvent.data) as BridgeMessage;
+        if (msg.kind === 'ready') {
+          webViewReadyRef.current = true;
+          flushPendingCmds();
+          return;
+        }
+        if (msg.kind === 'sdpOffer') {
+          const auth = activeCallAuthRef.current;
+          if (!auth) {
+            dispatchToWebView({
+              type: 'sdpAnswer',
+              requestId: msg.requestId,
+              error: 'Missing Realtime session credentials.',
+            });
+            return;
+          }
+          void (async () => {
+            try {
+              const sdpRes = await fetch(auth.callsUrl, {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${auth.token}`,
+                  'Content-Type': 'application/sdp',
+                },
+                body: msg.sdp,
+              });
+              if (!sdpRes.ok) {
+                const errText = await sdpRes.text().catch(() => '');
+                dispatchToWebView({
+                  type: 'sdpAnswer',
+                  requestId: msg.requestId,
+                  error: `OpenAI WebRTC failed (${sdpRes.status}): ${errText || sdpRes.statusText}`,
+                });
+                return;
+              }
+              const answerSdp = await sdpRes.text();
+              dispatchToWebView({
+                type: 'sdpAnswer',
+                requestId: msg.requestId,
+                sdp: answerSdp,
+              });
+            } catch (err) {
+              dispatchToWebView({
+                type: 'sdpAnswer',
+                requestId: msg.requestId,
+                error: `WebRTC SDP exchange failed: ${err instanceof Error ? err.message : String(err)}`,
+              });
+            }
+          })();
+          return;
+        }
         if (msg.kind === 'state') {
           onStateChange(msg.state);
           return;
@@ -924,12 +1028,16 @@ export const ExpoRealtimeBridge = forwardRef<ExpoRealtimeHandle, ExpoRealtimeBri
         <NativeWebView
           ref={webViewRef}
           originWhitelist={['*']}
-          source={{ html: WEBRTC_BRIDGE_HTML, baseUrl: 'https://openspeak.local' }}
+          source={{ html: WEBRTC_BRIDGE_HTML, baseUrl: 'https://openspeak.semistrict.com' }}
           javaScriptEnabled
           domStorageEnabled
           allowsInlineMediaPlayback
           mediaPlaybackRequiresUserAction={false}
           mediaCapturePermissionGrantType="grant"
+          onLoadEnd={() => {
+            webViewReadyRef.current = true;
+            flushPendingCmds();
+          }}
           onMessage={handleMessage}
         />
       </View>

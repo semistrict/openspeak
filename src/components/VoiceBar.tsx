@@ -2,17 +2,24 @@ import React, { useState } from 'react';
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { fonts, theme } from '../theme';
 import type { ConnectionState, SessionMode, VoiceInputMode } from '../types';
+import { HeadphonesIcon, LoadingDotsIcon, MicIcon, MicOffIcon } from './Icons';
 
 interface VoiceBarProps {
   connectionState: ConnectionState;
   sessionMode: SessionMode;
+  hasCredentials?: boolean;
   isMuted: boolean;
   micLevel: number;
   speakerLevel: number;
   isAssistantSpeaking: boolean;
   isAskingAmbient?: boolean;
+  hasAmbientHistory?: boolean;
   voiceInputMode?: VoiceInputMode;
   isPttPressed?: boolean;
+  canGenerateStory?: boolean;
+  hasActiveBriefing?: boolean;
+  isGeneratingBriefing?: boolean;
+  onGenerateBriefing?: () => void;
   onPttStart?: () => void;
   onPttStop?: () => void;
   onToggleTalk: () => void;
@@ -22,23 +29,29 @@ interface VoiceBarProps {
 }
 
 const BARS = [
-  { weight: 0.5, color: theme.coral },
-  { weight: 0.85, color: theme.sun },
+  { weight: 0.35, color: theme.coral },
+  { weight: 0.7, color: theme.sun },
   { weight: 1.0, color: theme.mint },
-  { weight: 0.8, color: theme.cobalt },
-  { weight: 0.5, color: theme.blush },
+  { weight: 0.75, color: theme.cobalt },
+  { weight: 0.4, color: theme.blush },
 ] as const;
 
 export function VoiceBar({
   connectionState,
   sessionMode,
+  hasCredentials = true,
   isMuted,
   micLevel,
   speakerLevel,
   isAssistantSpeaking,
   isAskingAmbient = false,
-  voiceInputMode = 'vad',
+  hasAmbientHistory = false,
+  voiceInputMode = 'ptt',
   isPttPressed = false,
+  canGenerateStory = false,
+  hasActiveBriefing = false,
+  isGeneratingBriefing = false,
+  onGenerateBriefing,
   onPttStart,
   onPttStop,
   onToggleTalk,
@@ -52,70 +65,97 @@ export function VoiceBar({
   const isAmbient = sessionMode === 'ambient';
 
   const activeLevel = isAssistantSpeaking ? speakerLevel : isMuted ? 0 : micLevel;
+  const showMeterStrip = isConnected || isConnecting || isAmbient;
+  const showAmbientAskRow = isAmbient || hasAmbientHistory;
+
+  const meterLabel = isAmbient
+    ? 'Ambient listening (silent mode · 1h auto-reset)'
+    : isConnecting
+      ? 'Connecting tutor…'
+      : isAssistantSpeaking
+        ? 'Tutor speaking…'
+        : voiceInputMode === 'ptt'
+          ? isPttPressed
+            ? 'Listening… release to send'
+            : 'Ready · Hold to Talk'
+          : isMuted
+            ? 'Mic muted'
+            : 'Listening…';
 
   const handleSubmit = () => {
     const trimmed = draft.trim();
     if (!trimmed) {
       return;
     }
-    if (!isConnected && !isAmbient) {
+    if (!isConnected && !showAmbientAskRow) {
       return;
     }
     onSendText(trimmed);
     setDraft('');
   };
 
-  if (isAmbient) {
-    return (
-      <View style={styles.outer}>
-        <View style={[styles.liveDock, styles.ambientDock]}>
-          <View style={styles.meter}>
+  return (
+    <View style={styles.outer}>
+      {showAmbientAskRow ? (
+        <View style={styles.askRow}>
+          <TextInput
+            value={draft}
+            onChangeText={setDraft}
+            onSubmitEditing={handleSubmit}
+            placeholder={
+              isAskingAmbient
+                ? 'Checking what we heard…'
+                : isAmbient
+                  ? 'Ask about what’s playing…'
+                  : 'Ask about overheard TV show…'
+            }
+            placeholderTextColor={theme.inkMuted}
+            returnKeyType="send"
+            style={styles.askInput}
+          />
+          <Pressable
+            disabled={!draft.trim() || isAskingAmbient}
+            onPress={handleSubmit}
+            style={({ pressed }) => [
+              styles.askBtn,
+              (!draft.trim() || isAskingAmbient) && styles.btnDisabled,
+              pressed && styles.buttonPressed,
+            ]}
+          >
+            <Text style={styles.askBtnText}>{isAskingAmbient ? '…' : 'Ask'}</Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      {showMeterStrip ? (
+        <View style={styles.meterStrip}>
+          <Text numberOfLines={1} style={styles.meterLabel}>
+            {meterLabel}
+          </Text>
+          <View style={styles.meterBars}>
             {BARS.map((bar, idx) => (
               <View
                 key={idx}
                 style={[
                   styles.bar,
                   {
-                    height: Math.max(6, Math.round(6 + micLevel * bar.weight * 20)),
-                    backgroundColor: theme.mint,
+                    height: Math.max(4, Math.round(4 + activeLevel * 12 * bar.weight)),
+                    backgroundColor: isAmbient ? theme.mint : bar.color,
                   },
                 ]}
               />
             ))}
           </View>
-
-          <TextInput
-            value={draft}
-            onChangeText={setDraft}
-            onSubmitEditing={handleSubmit}
-            placeholder={
-              isAskingAmbient ? 'Checking what we heard…' : 'Ask about what you’re hearing…'
-            }
-            placeholderTextColor={theme.inkMuted}
-            returnKeyType="send"
-            style={styles.input}
-          />
-
-          <Pressable
-            onPress={onToggleAmbient}
-            style={({ pressed }) => [styles.endButton, pressed && styles.chipPressed]}
-          >
-            <Text style={styles.endText}>Stop</Text>
-          </Pressable>
         </View>
-      </View>
-    );
-  }
+      ) : null}
 
-  if (voiceInputMode === 'ptt') {
-    return (
-      <View style={styles.outer}>
-        <View style={styles.idleRow}>
+      <View style={styles.controlsRow}>
+        {voiceInputMode === 'ptt' && !isAmbient ? (
           <Pressable
             disabled={isConnecting}
             onPressIn={() => {
-              if (isConnected) {
-                onPttStart?.();
+              if (onPttStart) {
+                onPttStart();
               } else {
                 onToggleTalk();
               }
@@ -126,118 +166,94 @@ export function VoiceBar({
               }
             }}
             style={({ pressed }) => [
-              styles.talkButton,
+              styles.primaryBtn,
+              isConnected && !isPttPressed && styles.primaryPttReady,
+              isPttPressed && styles.primaryPttActive,
+              isConnecting && styles.primaryConnecting,
               (pressed || isPttPressed) && styles.buttonPressed,
-              isConnecting && styles.talkConnecting,
-              isPttPressed && styles.talkPttActive,
             ]}
           >
-            <View style={[styles.talkBadge, isPttPressed && styles.talkBadgeLive]} />
-            <Text style={[styles.talkText, isPttPressed && styles.talkTextDark]}>
+            <View style={[styles.primaryDot, isPttPressed && styles.primaryDotLive]} />
+            <Text style={[styles.primaryText, isPttPressed && styles.primaryTextDark]}>
               {isConnecting
                 ? 'Connecting…'
                 : isConnected
                   ? isPttPressed
                     ? 'Release to Send'
-                    : isAssistantSpeaking
-                      ? 'Hold to Interrupt'
-                      : 'Hold to Talk'
-                  : 'Reconnect'}
+                    : 'Hold to Talk'
+                  : hasCredentials
+                    ? 'Hold to Talk'
+                    : 'Sign In to Talk'}
             </Text>
           </Pressable>
-
-          <Pressable
-            disabled={isConnecting}
-            onPress={onToggleAmbient}
-            style={({ pressed }) => [styles.listenButton, pressed && styles.buttonPressed]}
-          >
-            <View style={styles.listenBadge} />
-            <Text style={styles.listenText}>Listen</Text>
-          </Pressable>
-        </View>
-      </View>
-    );
-  }
-
-  if (!isConnected) {
-    return (
-      <View style={styles.outer}>
-        <View style={styles.idleRow}>
+        ) : (
           <Pressable
             disabled={isConnecting}
             onPress={onToggleTalk}
             style={({ pressed }) => [
-              styles.talkButton,
+              styles.primaryBtn,
+              isConnected && styles.primaryLive,
+              isConnecting && styles.primaryConnecting,
               pressed && styles.buttonPressed,
-              isConnecting && styles.talkConnecting,
             ]}
           >
-            <View style={styles.talkBadge} />
-            <Text style={styles.talkText}>
-              {isConnecting ? 'Connecting…' : 'Start Talking'}
+            <View style={[styles.primaryDot, isConnected && styles.primaryDotLive]} />
+            <Text style={[styles.primaryText, isConnected && styles.primaryTextDark]}>
+              {isConnected ? 'Stop Talking' : isConnecting ? 'Connecting…' : 'Start Talking'}
             </Text>
           </Pressable>
+        )}
 
+        {canGenerateStory && onGenerateBriefing ? (
+          <Pressable
+            disabled={isGeneratingBriefing}
+            onPress={onGenerateBriefing}
+            style={({ pressed }) => [
+              styles.storyBtn,
+              hasActiveBriefing && styles.storyBtnActive,
+              isGeneratingBriefing && styles.btnDisabled,
+              pressed && styles.buttonPressed,
+            ]}
+          >
+            {isGeneratingBriefing ? (
+              <LoadingDotsIcon size={14} color={theme.ink} />
+            ) : (
+              <>
+                <HeadphonesIcon size={14} color={theme.ink} />
+                <Text style={styles.storyBtnText}>Story</Text>
+              </>
+            )}
+          </Pressable>
+        ) : null}
+
+        {voiceInputMode === 'vad' && isConnected ? (
+          <Pressable
+            onPress={onToggleMute}
+            style={({ pressed }) => [
+              styles.muteBtn,
+              isMuted && styles.muteBtnActive,
+              pressed && styles.buttonPressed,
+            ]}
+          >
+            {isMuted ? (
+              <MicOffIcon size={16} color={theme.danger} />
+            ) : (
+              <MicIcon size={16} color={theme.ink} />
+            )}
+          </Pressable>
+        ) : (
           <Pressable
             disabled={isConnecting}
             onPress={onToggleAmbient}
-            style={({ pressed }) => [styles.listenButton, pressed && styles.buttonPressed]}
+            style={({ pressed }) => [
+              styles.secondaryBtn,
+              isAmbient && styles.secondaryBtnActive,
+              pressed && styles.buttonPressed,
+            ]}
           >
-            <View style={styles.listenBadge} />
-            <Text style={styles.listenText}>Listen</Text>
+            <Text style={styles.secondaryText}>{isAmbient ? 'Stop Listen' : 'Listen'}</Text>
           </Pressable>
-        </View>
-      </View>
-    );
-  }
-
-  return (
-    <View style={styles.outer}>
-      <View style={styles.liveDock}>
-        <View style={styles.meter}>
-          {BARS.map((bar, idx) => (
-            <View
-              key={idx}
-              style={[
-                styles.bar,
-                {
-                  height: Math.max(6, Math.round(6 + activeLevel * bar.weight * 20)),
-                  backgroundColor: bar.color,
-                },
-              ]}
-            />
-          ))}
-        </View>
-
-        <TextInput
-          value={draft}
-          onChangeText={setDraft}
-          onSubmitEditing={handleSubmit}
-          placeholder={isAssistantSpeaking ? 'Speaking…' : 'Listening… or type here'}
-          placeholderTextColor={theme.inkMuted}
-          returnKeyType="send"
-          style={styles.input}
-        />
-
-        <Pressable
-          onPress={onToggleMute}
-          style={({ pressed }) => [
-            styles.chipButton,
-            isMuted && styles.mutedChip,
-            pressed && styles.chipPressed,
-          ]}
-        >
-          <Text style={[styles.chipText, isMuted && styles.mutedChipText]}>
-            {isMuted ? 'Unmute' : 'Mute'}
-          </Text>
-        </Pressable>
-
-        <Pressable
-          onPress={onToggleTalk}
-          style={({ pressed }) => [styles.endButton, pressed && styles.chipPressed]}
-        >
-          <Text style={styles.endText}>End</Text>
-        </Pressable>
+        )}
       </View>
     </View>
   );
@@ -245,172 +261,182 @@ export function VoiceBar({
 
 const styles = StyleSheet.create({
   outer: {
-    paddingHorizontal: 20,
-    paddingTop: 10,
-    paddingBottom: 18,
-    alignItems: 'center',
+    paddingHorizontal: 14,
+    paddingTop: 9,
+    paddingBottom: 14,
+    backgroundColor: theme.surface,
+    borderTopWidth: 2,
+    borderTopColor: theme.ink,
+    gap: 8,
   },
-  idleRow: {
+  askRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-    gap: 10,
+    gap: 8,
   },
-  talkButton: {
-    height: 52,
-    paddingHorizontal: 26,
-    borderRadius: 999,
-    backgroundColor: theme.coral,
-    borderWidth: 2.5,
-    borderBottomWidth: 5,
+  askInput: {
+    flex: 1,
+    borderRadius: 12,
+    borderWidth: 2,
     borderColor: theme.ink,
+    backgroundColor: theme.bg,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    fontFamily: fonts.body,
+    fontSize: 13.5,
+    color: theme.ink,
+  },
+  askBtn: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 12,
+    backgroundColor: theme.sun,
+    borderWidth: 2,
+    borderBottomWidth: 3.5,
+    borderColor: theme.ink,
+  },
+  askBtnText: {
+    fontFamily: fonts.display,
+    fontSize: 13,
+    fontWeight: '800',
+    color: theme.ink,
+  },
+  meterStrip: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-    gap: 9,
+    justifyContent: 'space-between',
+    paddingHorizontal: 2,
   },
-  listenButton: {
-    height: 52,
-    paddingHorizontal: 22,
+  meterLabel: {
+    fontFamily: fonts.display,
+    fontSize: 12,
+    fontWeight: '700',
+    color: theme.inkSoft,
+    flex: 1,
+    marginRight: 8,
+  },
+  meterBars: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    height: 16,
+  },
+  bar: {
+    width: 4,
     borderRadius: 999,
-    backgroundColor: theme.mintSoft,
-    borderWidth: 2.5,
-    borderBottomWidth: 5,
-    borderColor: theme.ink,
+  },
+  controlsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  primaryBtn: {
+    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
+    paddingVertical: 13,
+    paddingHorizontal: 14,
+    borderRadius: 999,
+    backgroundColor: theme.coral,
+    borderWidth: 2.5,
+    borderBottomWidth: 4.5,
+    borderColor: theme.ink,
   },
-  buttonPressed: {
-    borderBottomWidth: 2.5,
-    transform: [{ translateY: 2 }],
-  },
-  talkConnecting: {
-    backgroundColor: theme.sun,
-  },
-  talkPttActive: {
-    backgroundColor: theme.mint,
-  },
-  talkBadgeLive: {
+  primaryPttReady: {
     backgroundColor: theme.coral,
   },
-  talkTextDark: {
-    color: theme.ink,
+  primaryPttActive: {
+    backgroundColor: theme.mint,
   },
-  talkBadge: {
-    width: 10,
-    height: 10,
-    borderRadius: 5,
+  primaryLive: {
+    backgroundColor: theme.sun,
+  },
+  primaryConnecting: {
+    backgroundColor: theme.sun,
+  },
+  primaryDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 999,
     backgroundColor: theme.sun,
     borderWidth: 1.5,
     borderColor: theme.ink,
   },
-  listenBadge: {
-    width: 10,
-    height: 10,
-    borderRadius: 5,
-    backgroundColor: theme.mint,
-    borderWidth: 1.5,
-    borderColor: theme.ink,
+  primaryDotLive: {
+    backgroundColor: theme.coral,
   },
-  talkText: {
+  primaryText: {
     fontFamily: fonts.display,
     fontSize: 15,
     fontWeight: '800',
     color: '#FFFFFF',
     letterSpacing: -0.2,
   },
-  listenText: {
-    fontFamily: fonts.display,
-    fontSize: 15,
-    fontWeight: '800',
-    color: theme.ink,
-    letterSpacing: -0.2,
-  },
-  liveDock: {
-    width: '100%',
-    maxWidth: 660,
-    minHeight: 56,
-    borderRadius: 999,
-    backgroundColor: theme.surface,
-    borderWidth: 2.5,
-    borderBottomWidth: 5,
-    borderColor: theme.ink,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  ambientDock: {
-    backgroundColor: theme.mintSoft,
-  },
-  meter: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 3.5,
-    paddingLeft: 8,
-    paddingRight: 2,
-    height: 28,
-  },
-  bar: {
-    width: 4,
-    borderRadius: 3,
-    borderWidth: 1,
-    borderColor: theme.ink,
-  },
-  input: {
-    flex: 1,
-    height: 38,
-    paddingHorizontal: 8,
-    fontFamily: fonts.body,
-    fontSize: 14,
-    fontWeight: '500',
+  primaryTextDark: {
     color: theme.ink,
   },
-  chipButton: {
-    height: 36,
-    paddingHorizontal: 14,
-    borderRadius: 999,
-    backgroundColor: theme.surfaceTint,
-    borderWidth: 2,
-    borderBottomWidth: 3.5,
-    borderColor: theme.ink,
+  storyBtn: {
+    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
+    gap: 5,
+    paddingVertical: 13,
+    paddingHorizontal: 13,
+    borderRadius: 999,
+    backgroundColor: theme.cobaltSoft,
+    borderWidth: 2.5,
+    borderBottomWidth: 4.5,
+    borderColor: theme.ink,
   },
-  chipPressed: {
-    borderBottomWidth: 2,
-    transform: [{ translateY: 1.5 }],
-  },
-  chipText: {
-    fontFamily: fonts.display,
-    fontSize: 12,
-    fontWeight: '700',
-    color: theme.ink,
-  },
-  mutedChip: {
+  storyBtnActive: {
     backgroundColor: theme.sun,
   },
-  mutedChipText: {
+  storyBtnText: {
+    fontFamily: fonts.display,
+    fontSize: 13.5,
+    fontWeight: '800',
     color: theme.ink,
   },
-  endButton: {
-    height: 36,
-    paddingHorizontal: 16,
-    borderRadius: 999,
-    backgroundColor: theme.dangerSoft,
-    borderWidth: 2,
-    borderBottomWidth: 3.5,
-    borderColor: theme.ink,
+  secondaryBtn: {
     alignItems: 'center',
     justifyContent: 'center',
+    paddingVertical: 13,
+    paddingHorizontal: 14,
+    borderRadius: 999,
+    backgroundColor: theme.mintSoft,
+    borderWidth: 2.5,
+    borderBottomWidth: 4.5,
+    borderColor: theme.ink,
   },
-  endText: {
+  secondaryBtnActive: {
+    backgroundColor: theme.mint,
+  },
+  secondaryText: {
     fontFamily: fonts.display,
-    fontSize: 12,
+    fontSize: 13.5,
     fontWeight: '800',
-    color: theme.danger,
+    color: theme.ink,
+  },
+  muteBtn: {
+    width: 48,
+    height: 48,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: 999,
+    backgroundColor: theme.surfaceTint,
+    borderWidth: 2.5,
+    borderBottomWidth: 4.5,
+    borderColor: theme.ink,
+  },
+  muteBtnActive: {
+    backgroundColor: theme.dangerSoft,
+  },
+  buttonPressed: {
+    transform: [{ translateY: 1.5 }],
+  },
+  btnDisabled: {
+    opacity: 0.55,
   },
 });
