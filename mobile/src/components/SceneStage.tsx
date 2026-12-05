@@ -8,14 +8,14 @@ import {
   View,
   type LayoutChangeEvent,
 } from 'react-native';
-import { fonts, theme } from '../theme';
 import type {
   LearningScene,
   SceneAmbientProp,
   SceneAnimationSpeed,
   SceneAnimationType,
   SceneItem,
-} from '../types';
+} from '@openspeak/core';
+import { fonts, theme } from '../theme';
 
 import { ChevronIcon } from './Icons';
 

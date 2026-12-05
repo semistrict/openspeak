@@ -1,7 +1,10 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
+  formatAccountHeaderLabel,
   getActiveProficiency,
   OpenSpeakController,
+  resolvePrimaryVoiceButtonLabel,
+  resolveVoiceMeterLabel,
   type AudioPlaybackAdapter,
   type VoiceInputMode,
   type VoiceTransportAdapter,
@@ -359,13 +362,7 @@ export function App() {
             onClick={() => setShowSettings(true)}
             title={authUser?.email || 'Settings'}
           >
-            {authUser
-              ? authUser.email.startsWith('usr_')
-                ? 'Account'
-                : authUser.email.split('@')[0]
-              : !hasCredentials
-                ? 'Sign In'
-                : 'Settings'}
+            {formatAccountHeaderLabel(authUser, hasCredentials)}
           </button>
         </div>
       </header>
@@ -478,19 +475,15 @@ export function App() {
             sessionMode === 'ambient' ? (
               <div className="meter-strip">
                 <span className="meter-label">
-                  {sessionMode === 'ambient'
-                    ? 'Ambient listening (silent mode · 1h auto-reset)'
-                    : connectionState === 'connecting'
-                      ? 'Connecting tutor…'
-                      : isAssistantSpeaking
-                        ? 'Tutor speaking…'
-                        : voiceInputMode === 'ptt'
-                          ? isPttPressed
-                            ? 'Listening… release to send'
-                            : 'Ready · Hold to Talk (or Space)'
-                          : isMuted
-                            ? 'Mic muted'
-                            : 'Listening…'}
+                  {resolveVoiceMeterLabel({
+                    sessionMode,
+                    connectionState,
+                    isAssistantSpeaking,
+                    voiceInputMode,
+                    isPttPressed,
+                    isMuted,
+                    includeSpaceHint: true,
+                  })}
                 </span>
                 <div className="meter-bars">
                   {meterHeights.map((h, i) => (
@@ -523,15 +516,13 @@ export function App() {
                   onPointerUp={() => controller.stopPtt()}
                   onPointerCancel={() => controller.stopPtt()}
                 >
-                  {connectionState === 'connecting'
-                    ? 'Connecting…'
-                    : connectionState === 'connected'
-                      ? isPttPressed
-                        ? 'Release to Send'
-                        : 'Hold to Talk'
-                      : hasCredentials
-                        ? 'Hold to Talk'
-                        : 'Sign In to Talk'}
+                  {resolvePrimaryVoiceButtonLabel({
+                    connectionState,
+                    voiceInputMode,
+                    sessionMode,
+                    isPttPressed,
+                    hasCredentials,
+                  })}
                 </button>
               ) : (
                 <button
@@ -545,11 +536,13 @@ export function App() {
                   }`}
                   onClick={() => void controller.toggleTalk()}
                 >
-                  {connectionState === 'connected'
-                    ? 'Stop Talking'
-                    : connectionState === 'connecting'
-                      ? 'Connecting…'
-                      : 'Start Talking'}
+                  {resolvePrimaryVoiceButtonLabel({
+                    connectionState,
+                    voiceInputMode,
+                    sessionMode,
+                    isPttPressed,
+                    hasCredentials,
+                  })}
                 </button>
               )}
 

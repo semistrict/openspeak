@@ -1,71 +1,55 @@
 import {
-  OpenSpeakController,
-  resolveActiveBriefingSegmentIndex,
-  type VoiceTransportAdapter,
-} from '@openspeak/core';
-import { normalizePhraseMapping } from '../src/agents/phraseMapper';
-import {
-  buildSceneDesignerPrompts,
-  normalizeDesignedScene,
-} from '../src/agents/sceneDesigner';
-import {
-  ENV,
-  normalizeLanguageKey,
-  resolveTtsVoiceForLanguage,
-  resolveVoiceForLanguage,
-} from '../src/config/env';
-import {
   appendAmbientUtterance,
-  ensureFreshAmbientContext,
-  isAmbientStale,
-} from '../src/harness/ambientHarness';
-import {
-  detectSessionGap,
-  findCurrentSessionStartIndex,
-  formatMemoryForInstructions,
-  formatPedagogyForInstructions,
-  getRecentMessagesForHydration,
-  getSupersededItemIds,
-  shouldCompress,
-} from '../src/harness/contextHarness';
-import {
   applyProficiencyObservation,
-  cefrToMidpoint,
-  createEmptyProficiency,
-  getActiveProficiency,
-  getCefrTtsSpeed,
-  getCefrVadSilenceMs,
-  scoreToCefr,
-} from '../src/pedagogy/proficiency';
-import {
-  computeNextIntervalDays,
-  computeRetrievability,
-  createLexicalItem,
-  detectExactLexicalProduction,
-  extractCapturablePhrase,
-  normalizePhraseKey,
-  recordLexicalReview,
-  recordPhraseLookupLapse,
-  selectDueLexicalItems,
-} from '../src/pedagogy/srs';
-import {
   applyRealtimeEventToMessages,
   buildHydrationEvents,
   buildInstructions,
+  buildSceneDesignerPrompts,
   buildSessionUpdateEvent,
-  parseToolCallEvent,
-} from '../src/realtime/protocol';
-import {
+  cefrToMidpoint,
+  computeNextIntervalDays,
+  computeRetrievability,
   createEmptyAmbientContext,
+  createEmptyProficiency,
+  createLexicalItem,
+  detectExactLexicalProduction,
+  detectSessionGap,
   EMPTY_CHAT_STATE,
   EMPTY_LEARNER_PROFILE,
   EMPTY_MEMORY,
+  ensureFreshAmbientContext,
+  ENV,
+  extractCapturablePhrase,
+  findCurrentSessionStartIndex,
+  formatMemoryForInstructions,
+  formatPedagogyForInstructions,
+  getActiveProficiency,
+  getCefrTtsSpeed,
+  getCefrVadSilenceMs,
+  getRecentMessagesForHydration,
+  getSupersededItemIds,
+  isAmbientStale,
+  normalizeDesignedScene,
+  normalizeLanguageKey,
+  normalizePhraseKey,
+  normalizePhraseMapping,
+  OpenSpeakController,
+  parseToolCallEvent,
+  recordLexicalReview,
+  recordPhraseLookupLapse,
+  resolveActiveBriefingSegmentIndex,
+  resolveTtsVoiceForLanguage,
+  resolveVoiceForLanguage,
+  scoreToCefr,
+  selectDueLexicalItems,
+  shouldCompress,
   type CefrLevel,
   type ChatMessage,
   type ChatState,
   type LearnerProfile,
   type ListeningBriefing,
-} from '../src/types';
+  type VoiceTransportAdapter,
+} from '@openspeak/core';
 
 describe('OpenAI Realtime GA protocol & native voice helpers', () => {
   it('loads latest model defaults from .env config and builds GA session.update with noise reduction + VAD', () => {

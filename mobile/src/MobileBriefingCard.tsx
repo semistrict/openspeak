@@ -1,10 +1,13 @@
 import { setAudioModeAsync, useAudioPlayer, useAudioPlayerStatus } from 'expo-audio';
 import { File, Paths } from 'expo-file-system';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { BriefingCard } from '../../src/components/BriefingCard';
-import type { ModelEnvConfig } from '../../src/config/env';
-import { fetchBriefingAudioArrayBuffer } from '../../src/sync/doClient';
-import type { ListeningBriefing, PhraseSegment } from '../../src/types';
+import {
+  fetchBriefingAudioArrayBuffer,
+  type ListeningBriefing,
+  type ModelEnvConfig,
+  type PhraseSegment,
+} from '@openspeak/core';
+import { BriefingCard } from './components/BriefingCard';
 
 export interface MobileBriefingCardProps {
   briefing: ListeningBriefing;

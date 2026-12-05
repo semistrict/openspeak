@@ -1,10 +1,17 @@
 import {
+  buildBriefingDiscussionCueText,
   buildHydrationEvents,
   buildInstructions,
+  buildSceneTapCueText,
   buildSessionUpdateEvent,
-  createRealtimeSessionOnDO,
+  buildToolOutputEvent,
+  buildUserInputTextEvent,
+  buildWelcomeGreetingCueText,
+  mintRealtimeEphemeralSecret,
   parseRealtimeEvent,
   parseToolCallEvent,
+  PTT_MIN_HOLD_MS,
+  PTT_RELEASE_TAIL_MS,
   resolveVoiceForLanguage,
   transcribeAudioOnDO,
   type ChatMessage,
@@ -37,12 +44,6 @@ export interface DesktopRealtimeCallbacks {
   onError: (message: string) => void;
 }
 
-interface ClientSecretResponse {
-  value?: string;
-  client_secret?: { value?: string };
-  error?: { message?: string };
-}
-
 function log(tag: string, message: string): void {
   void window.openspeak?.log(tag, message);
 }
@@ -60,77 +61,6 @@ function computeRms(analyser: AnalyserNode | null): number {
   }
   const rms = Math.sqrt(sum / buf.length);
   return Math.min(1, Math.sqrt(rms) * 2.4);
-}
-
-async function mintEphemeralSecret(
-  config: ModelEnvConfig,
-  apiKey: string,
-  context: DesktopConnectContext,
-  preferredVoice: string,
-): Promise<{ token: string; resolvedVoice: string }> {
-  const serverUrl = config.tokenServerUrl.trim().replace(/\/+$/, '');
-  if (serverUrl.length > 0) {
-    log(
-      'SESSION',
-      `Requesting ephemeral secret via Cap'n Web /rpc (model=${config.realtimeModel}, voice=${preferredVoice})`,
-    );
-    const data = await createRealtimeSessionOnDO(
-      config,
-      {
-        model: config.realtimeModel,
-        voice: preferredVoice,
-        instructions: buildInstructions(
-          context.learningLanguage,
-          context.memory,
-          context.scene,
-          context.pedagogy,
-        ),
-      },
-      apiKey,
-    );
-    const token = data.value ?? data.client_secret?.value;
-    if (!token) {
-      throw new Error('Server did not return an ephemeral Realtime secret.');
-    }
-    log('SESSION', `Ephemeral secret minted cleanly via Cap'n Web (voice=${preferredVoice})`);
-    return { token, resolvedVoice: preferredVoice };
-  }
-
-  const trimmedKey = apiKey.trim();
-  if (!trimmedKey) {
-    throw new Error('Sign in via Cloudflare Account in Settings or enter an OpenAI API key.');
-  }
-
-  log('SESSION', `Minting ephemeral secret directly from OpenAI (voice=${preferredVoice})`);
-  const res = await fetch(`${config.apiBaseUrl}/realtime/client_secrets`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${trimmedKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      session: {
-        type: 'realtime',
-        model: config.realtimeModel,
-        instructions: buildInstructions(
-          context.learningLanguage,
-          context.memory,
-          context.scene,
-          context.pedagogy,
-        ),
-        audio: { output: { voice: preferredVoice } },
-      },
-    }),
-  });
-  const data = (await res.json()) as ClientSecretResponse;
-  if (!res.ok) {
-    throw new Error(data.error?.message ?? `Failed to create session (${res.status}).`);
-  }
-  const token = data.value ?? data.client_secret?.value;
-  if (!token) {
-    throw new Error('OpenAI did not return an ephemeral secret.');
-  }
-  return { token, resolvedVoice: preferredVoice };
 }
 
 export class DesktopRealtimeClient {
@@ -178,7 +108,7 @@ export class DesktopRealtimeClient {
 
       const preferredVoice =
         context.voiceOverride || resolveVoiceForLanguage(context.learningLanguage, config);
-      const { token, resolvedVoice } = await mintEphemeralSecret(
+      const { token, resolvedVoice } = await mintRealtimeEphemeralSecret(
         config,
         apiKey,
         context,
@@ -442,7 +372,7 @@ export class DesktopRealtimeClient {
       if (!this.dc || this.dc.readyState !== 'open') {
         return;
       }
-      if (heldMs < 180) {
+      if (heldMs < PTT_MIN_HOLD_MS) {
         this.sendEvent({ type: 'input_audio_buffer.clear' });
         log('PTT', `ignored short tap (${heldMs}ms)`);
         return;
@@ -450,7 +380,7 @@ export class DesktopRealtimeClient {
       this.sendEvent({ type: 'input_audio_buffer.commit' });
       this.sendEvent({ type: 'response.create' });
       log('PTT', `commit (${heldMs}ms)`);
-    }, 180);
+    }, PTT_RELEASE_TAIL_MS);
   }
 
   setVoiceInputMode(
@@ -518,14 +448,7 @@ export class DesktopRealtimeClient {
   }
 
   sendToolOutput(callId: string, output: Record<string, unknown>, triggerResponse = true): void {
-    this.sendEvent({
-      type: 'conversation.item.create',
-      item: {
-        type: 'function_call_output',
-        call_id: callId,
-        output: JSON.stringify(output),
-      },
-    });
+    this.sendEvent(buildToolOutputEvent(callId, output));
     if (triggerResponse) {
       this.sendEvent({ type: 'response.create' });
     }
@@ -537,63 +460,17 @@ export class DesktopRealtimeClient {
     translation: string;
     phonetic: string;
   }): void {
-    this.sendEvent({
-      type: 'conversation.item.create',
-      item: {
-        type: 'message',
-        role: 'user',
-        content: [
-          {
-            type: 'input_text',
-            text: `[Scene tap: "${item.targetWord}" (${item.translation}, ${item.phonetic}). Say it naturally and give a quick playful cue to practice it!]`,
-          },
-        ],
-      },
-    });
+    this.sendEvent(buildUserInputTextEvent(buildSceneTapCueText(item)));
     this.sendEvent({ type: 'response.create' });
   }
 
   sendBriefingDiscussionCue(briefing: ListeningBriefing): void {
-    const prompt = briefing.comprehensionPrompt?.trim();
-    const cueText = prompt
-      ? `[Briefing finished: "${briefing.title}" — ${prompt}. Open a warm, natural discussion in ${briefing.language} reacting to this listening story and asking the learner about it!]`
-      : `[Briefing finished: "${briefing.title}" — ${briefing.topic}. Open a warm, natural discussion in ${briefing.language} asking the learner what they caught or thought about it!]`;
-    this.sendEvent({
-      type: 'conversation.item.create',
-      item: {
-        type: 'message',
-        role: 'user',
-        content: [
-          {
-            type: 'input_text',
-            text: cueText,
-          },
-        ],
-      },
-    });
+    this.sendEvent(buildUserInputTextEvent(buildBriefingDiscussionCueText(briefing)));
     this.sendEvent({ type: 'response.create' });
   }
 
   sendWelcomeGreetingCue(language: string, cefr: string): void {
-    const levelHint =
-      cefr === 'A0' || cefr === 'A1'
-        ? 'Keep it super short, slow, warm, and beginner-friendly (1-2 tiny simple sentences) so a total beginner can understand right away.'
-        : cefr === 'B2' || cefr === 'C1' || cefr === 'C2'
-          ? 'Speak naturally at conversational speed with a warm, engaging opening question.'
-          : 'Keep it friendly, clear, and easy to answer (1-2 short everyday sentences).';
-    this.sendEvent({
-      type: 'conversation.item.create',
-      item: {
-        type: 'message',
-        role: 'user',
-        content: [
-          {
-            type: 'input_text',
-            text: `[Onboarding: The learner just chose ${language} (level ${cefr}). Greet them warmly ONLY in ${language} and ask a light, fun first question to kick off the chat. ${levelHint}]`,
-          },
-        ],
-      },
-    });
+    this.sendEvent(buildUserInputTextEvent(buildWelcomeGreetingCueText(language, cefr)));
     this.sendEvent({ type: 'response.create' });
   }
 
@@ -602,14 +479,7 @@ export class DesktopRealtimeClient {
     if (!clean) {
       return;
     }
-    this.sendEvent({
-      type: 'conversation.item.create',
-      item: {
-        type: 'message',
-        role: 'user',
-        content: [{ type: 'input_text', text: clean }],
-      },
-    });
+    this.sendEvent(buildUserInputTextEvent(clean));
     this.sendEvent({ type: 'response.create' });
   }
 

@@ -1,9 +1,10 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
+  buildChatTimeline,
   DEFAULT_FRESH_SESSION_GAP_MS,
-  findCurrentSessionStartIndex,
   formatSessionDividerLabel,
   type ChatMessage,
+  type ChatTimelineEntry,
   type ConnectionState,
   type PhraseSegment,
   type SessionMode,
@@ -53,10 +54,7 @@ interface ActivePhrase {
   fullTranslation?: string;
 }
 
-type TimelineItem =
-  | { kind: 'message'; key: string; createdAt: number; order: number; message: ChatMessage }
-  | { kind: 'briefing'; key: string; createdAt: number; order: number; node: ReactNode }
-  | { kind: 'scene'; key: string; createdAt: number; order: number; node: ReactNode };
+type TimelineItem = ChatTimelineEntry;
 
 export function ChatView({
   messages,
@@ -94,80 +92,31 @@ export function ChatView({
 
   const effectiveNow = sessionNow ?? Date.now();
 
-  const timelineItems = useMemo<TimelineItem[]>(() => {
-    const visibleMessages = messages.filter(m => {
-      if (m.role !== 'user') {
-        return true;
-      }
-      const t = m.text.trim();
-      return (
-        !t.startsWith('[Scene ') &&
-        !t.startsWith('[Tapped scene ') &&
-        !t.startsWith('[Briefing ') &&
-        !t.startsWith('[Onboarding ')
-      );
-    });
-    const items: TimelineItem[] = visibleMessages.map((message, idx) => ({
-      kind: 'message',
-      key: `msg-${message.id}`,
-      createdAt: message.createdAt,
-      order: idx,
-      message,
-    }));
-
-    if (briefingNode && briefingId) {
-      items.push({
-        kind: 'briefing',
-        key: `briefing-${briefingId}`,
-        createdAt: briefingCreatedAt ?? effectiveNow,
-        order: messages.length + 1,
-        node: briefingNode,
-      });
-    }
-
-    if (sceneNode && sceneId) {
-      items.push({
-        kind: 'scene',
-        key: `scene-${sceneId}`,
-        createdAt: sceneCreatedAt ?? effectiveNow,
-        order: messages.length + 2,
-        node: sceneNode,
-      });
-    }
-
-    items.sort((a, b) => a.createdAt - b.createdAt || a.order - b.order);
-    return items;
-  }, [
-    briefingCreatedAt,
-    briefingId,
-    briefingNode,
-    effectiveNow,
-    messages,
-    sceneCreatedAt,
-    sceneId,
-    sceneNode,
-  ]);
-
-  const { earlierItems, currentItems, freshDividerLabel } = useMemo(() => {
-    const startIdx = findCurrentSessionStartIndex(timelineItems, effectiveNow, freshSessionGapMs);
-    const earlier = timelineItems.slice(0, startIdx);
-    const current = timelineItems.slice(startIdx);
-    const lastEarlier = earlier[earlier.length - 1] ?? null;
-    const firstCurrent = current[0] ?? null;
-    const divider =
-      earlier.length > 0
-        ? formatSessionDividerLabel(
-            firstCurrent ? firstCurrent.createdAt : effectiveNow,
-            lastEarlier ? lastEarlier.createdAt : null,
-            effectiveNow,
-          )
-        : '';
-    return {
-      earlierItems: earlier,
-      currentItems: current,
-      freshDividerLabel: divider,
-    };
-  }, [effectiveNow, freshSessionGapMs, timelineItems]);
+  const { allItems: timelineItems, earlierItems, currentItems, freshDividerLabel } = useMemo(
+    () =>
+      buildChatTimeline({
+        messages,
+        briefingId,
+        briefingCreatedAt,
+        hasBriefingNode: Boolean(briefingNode),
+        sceneId,
+        sceneCreatedAt,
+        hasSceneNode: Boolean(sceneNode),
+        now: effectiveNow,
+        freshSessionGapMs,
+      }),
+    [
+      briefingCreatedAt,
+      briefingId,
+      briefingNode,
+      effectiveNow,
+      freshSessionGapMs,
+      messages,
+      sceneCreatedAt,
+      sceneId,
+      sceneNode,
+    ],
+  );
 
   const hasEarlierHistory = earlierItems.length > 0;
   const lastMessageText = messages[messages.length - 1]?.text;
@@ -443,7 +392,7 @@ export function ChatView({
     }
     return (
       <div key={item.key} className={`inline-card-row ${item.kind}`}>
-        {item.node}
+        {item.kind === 'briefing' ? briefingNode : sceneNode}
       </div>
     );
   };

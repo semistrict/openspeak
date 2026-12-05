@@ -1,18 +1,17 @@
-import React, { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Fragment, useEffect, useMemo, useRef, useState, type ComponentRef } from 'react';
 import { Animated, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import {
+  buildChatTimeline,
   DEFAULT_FRESH_SESSION_GAP_MS,
-  findCurrentSessionStartIndex,
   formatSessionDividerLabel,
-} from '../harness/contextHarness';
+  type ChatMessage,
+  type ChatTimelineEntry,
+  type ConnectionState,
+  type PhraseSegment,
+  type SessionMode,
+  type VoiceInputMode,
+} from '@openspeak/core';
 import { fonts, theme } from '../theme';
-import type {
-  ChatMessage,
-  ConnectionState,
-  PhraseSegment,
-  SessionMode,
-  VoiceInputMode,
-} from '../types';
 import { VoiceBuddy, type BuddyMood } from './VoiceBuddy';
 import { CloseIcon, LoadingDotsIcon, SpeakIcon, StopIcon } from './Icons';
 
@@ -42,10 +41,7 @@ interface ChatViewProps {
   onPhraseHold?: (message: ChatMessage, segment: PhraseSegment) => void;
 }
 
-type TimelineItem =
-  | { kind: 'message'; key: string; createdAt: number; order: number; message: ChatMessage }
-  | { kind: 'briefing'; key: string; createdAt: number; order: number; node: React.ReactNode }
-  | { kind: 'scene'; key: string; createdAt: number; order: number; node: React.ReactNode };
+type TimelineItem = ChatTimelineEntry;
 
 interface ActivePhraseSelection {
   messageId: string;
@@ -385,7 +381,7 @@ export function ChatView({
   onRequestPhraseMap,
   onPhraseHold,
 }: ChatViewProps) {
-  const scrollRef = useRef<ScrollView>(null);
+  const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
   const freshPageYRef = useRef(0);
   const freshPageHeightRef = useRef(0);
   const [viewportHeight, setViewportHeight] = useState(0);
@@ -396,72 +392,31 @@ export function ChatView({
   onPhraseHoldRef.current = onPhraseHold;
 
   const effectiveNow = sessionNow ?? Date.now();
-  const timelineItems = useMemo<TimelineItem[]>(() => {
-    const visibleMessages = messages.filter(m => {
-      if (m.role !== 'user') {
-        return true;
-      }
-      const t = m.text.trim();
-      return (
-        !t.startsWith('[Scene ') &&
-        !t.startsWith('[Tapped scene ') &&
-        !t.startsWith('[Briefing ')
-      );
-    });
-    const items: TimelineItem[] = visibleMessages.map((message, idx) => ({
-      kind: 'message',
-      key: `msg-${message.id}`,
-      createdAt: message.createdAt,
-      order: idx,
-      message,
-    }));
-    if (briefingNode && briefingId) {
-      items.push({
-        kind: 'briefing',
-        key: `briefing-${briefingId}`,
-        createdAt: briefingCreatedAt ?? effectiveNow,
-        order: messages.length + 1,
-        node: briefingNode,
-      });
-    }
-    if (sceneNode && sceneId) {
-      items.push({
-        kind: 'scene',
-        key: `scene-${sceneId}`,
-        createdAt: sceneCreatedAt ?? effectiveNow,
-        order: messages.length + 2,
-        node: sceneNode,
-      });
-    }
-    items.sort((a, b) => a.createdAt - b.createdAt || a.order - b.order);
-    return items;
-  }, [
-    briefingCreatedAt,
-    briefingId,
-    briefingNode,
-    effectiveNow,
-    messages,
-    sceneCreatedAt,
-    sceneId,
-    sceneNode,
-  ]);
-
-  const { earlierItems, currentItems, freshDividerLabel } = useMemo(() => {
-    const startIdx = findCurrentSessionStartIndex(timelineItems, effectiveNow, freshSessionGapMs);
-    const earlier = timelineItems.slice(0, startIdx);
-    const current = timelineItems.slice(startIdx);
-    const lastEarlier = earlier[earlier.length - 1] ?? null;
-    const firstCurrent = current[0] ?? null;
-    const divider =
-      earlier.length > 0
-        ? formatSessionDividerLabel(
-            firstCurrent ? firstCurrent.createdAt : effectiveNow,
-            lastEarlier ? lastEarlier.createdAt : null,
-            effectiveNow,
-          )
-        : '';
-    return { earlierItems: earlier, currentItems: current, freshDividerLabel: divider };
-  }, [effectiveNow, freshSessionGapMs, timelineItems]);
+  const { allItems: timelineItems, earlierItems, currentItems, freshDividerLabel } = useMemo(
+    () =>
+      buildChatTimeline({
+        messages,
+        briefingId,
+        briefingCreatedAt,
+        hasBriefingNode: Boolean(briefingNode),
+        sceneId,
+        sceneCreatedAt,
+        hasSceneNode: Boolean(sceneNode),
+        now: effectiveNow,
+        freshSessionGapMs,
+      }),
+    [
+      briefingCreatedAt,
+      briefingId,
+      briefingNode,
+      effectiveNow,
+      freshSessionGapMs,
+      messages,
+      sceneCreatedAt,
+      sceneId,
+      sceneNode,
+    ],
+  );
 
   const hasEarlierHistory = earlierItems.length > 0;
   const lastTimelineKey = timelineItems[timelineItems.length - 1]?.key ?? '';
@@ -547,7 +502,9 @@ export function ChatView({
         />
       );
     }
-    return <Fragment key={item.key}>{item.node}</Fragment>;
+    return (
+      <Fragment key={item.key}>{item.kind === 'briefing' ? briefingNode : sceneNode}</Fragment>
+    );
   };
 
   if (timelineItems.length === 0) {

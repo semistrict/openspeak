@@ -1,7 +1,13 @@
 import React, { useState } from 'react';
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import {
+  resolvePrimaryVoiceButtonLabel,
+  resolveVoiceMeterLabel,
+  type ConnectionState,
+  type SessionMode,
+  type VoiceInputMode,
+} from '@openspeak/core';
 import { fonts, theme } from '../theme';
-import type { ConnectionState, SessionMode, VoiceInputMode } from '../types';
 import { HeadphonesIcon, LoadingDotsIcon, MicIcon, MicOffIcon } from './Icons';
 
 interface VoiceBarProps {
@@ -68,19 +74,22 @@ export function VoiceBar({
   const showMeterStrip = isConnected || isConnecting || isAmbient;
   const showAmbientAskRow = isAmbient || hasAmbientHistory;
 
-  const meterLabel = isAmbient
-    ? 'Ambient listening (silent mode · 1h auto-reset)'
-    : isConnecting
-      ? 'Connecting tutor…'
-      : isAssistantSpeaking
-        ? 'Tutor speaking…'
-        : voiceInputMode === 'ptt'
-          ? isPttPressed
-            ? 'Listening… release to send'
-            : 'Ready · Hold to Talk'
-          : isMuted
-            ? 'Mic muted'
-            : 'Listening…';
+  const meterLabel = resolveVoiceMeterLabel({
+    sessionMode,
+    connectionState,
+    isAssistantSpeaking,
+    voiceInputMode,
+    isPttPressed,
+    isMuted,
+  });
+
+  const primaryLabel = resolvePrimaryVoiceButtonLabel({
+    connectionState,
+    voiceInputMode,
+    sessionMode,
+    isPttPressed,
+    hasCredentials,
+  });
 
   const handleSubmit = () => {
     const trimmed = draft.trim();
@@ -175,15 +184,7 @@ export function VoiceBar({
           >
             <View style={[styles.primaryDot, isPttPressed && styles.primaryDotLive]} />
             <Text style={[styles.primaryText, isPttPressed && styles.primaryTextDark]}>
-              {isConnecting
-                ? 'Connecting…'
-                : isConnected
-                  ? isPttPressed
-                    ? 'Release to Send'
-                    : 'Hold to Talk'
-                  : hasCredentials
-                    ? 'Hold to Talk'
-                    : 'Sign In to Talk'}
+              {primaryLabel}
             </Text>
           </Pressable>
         ) : (
@@ -199,7 +200,7 @@ export function VoiceBar({
           >
             <View style={[styles.primaryDot, isConnected && styles.primaryDotLive]} />
             <Text style={[styles.primaryText, isConnected && styles.primaryTextDark]}>
-              {isConnected ? 'Stop Talking' : isConnecting ? 'Connecting…' : 'Start Talking'}
+              {primaryLabel}
             </Text>
           </Pressable>
         )}

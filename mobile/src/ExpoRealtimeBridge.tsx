@@ -7,15 +7,18 @@ import {
   type WebViewProps,
 } from 'react-native-webview';
 import {
+  buildBriefingDiscussionCueText,
   buildHydrationEvents,
   buildInstructions,
-  createRealtimeSessionOnDO,
-  getCefrVadEagerness,
-  getCefrVadSilenceMs,
+  buildSceneTapCueText,
+  buildToolOutputEvent,
+  buildUserInputTextEvent,
+  buildWebRtcSessionUpdate,
+  buildWelcomeGreetingCueText,
   getServerAuthToken,
+  mintRealtimeEphemeralSecret,
   parseRealtimeEvent,
   parseToolCallEvent,
-  REALTIME_TOOLS,
   resolveVoiceForLanguage,
   type CefrLevel,
   type ChatMessage,
@@ -78,11 +81,6 @@ interface ExpoRealtimeBridgeProps {
   onMicLevel: (level: number) => void;
   onSpeakerLevel: (level: number, playing: boolean) => void;
   onError: (message: string) => void;
-}
-
-interface ClientSecretResponse {
-  value?: string;
-  client_secret?: { value?: string };
 }
 
 type BridgeMessage =
@@ -533,135 +531,6 @@ const WEBRTC_BRIDGE_HTML = `<!doctype html>
 </body>
 </html>`;
 
-async function mintEphemeralToken(
-  config: ModelEnvConfig,
-  apiKey: string,
-  context: ExpoConnectContext,
-  preferredVoice: string,
-): Promise<{ token: string; resolvedVoice: string }> {
-  const serverUrl = config.tokenServerUrl.trim();
-  if (serverUrl.length > 0) {
-    const data = await createRealtimeSessionOnDO(
-      config,
-      {
-        model: config.realtimeModel,
-        voice: preferredVoice,
-        instructions: buildInstructions(
-          context.learningLanguage,
-          context.memory,
-          context.scene,
-          context.pedagogy,
-        ),
-      },
-      apiKey,
-    );
-    const token = data.value ?? data.client_secret?.value;
-    if (!token) {
-      throw new Error('Token server did not return an ephemeral secret.');
-    }
-    return { token, resolvedVoice: preferredVoice };
-  }
-
-  const trimmedKey = apiKey.trim();
-  if (!trimmedKey) {
-    throw new Error('Add OPENAI_API_KEY in .env or enter it in Settings.');
-  }
-
-  const candidates =
-    preferredVoice === config.realtimeVoice
-      ? [preferredVoice]
-      : [preferredVoice, config.realtimeVoice];
-
-  let lastError = 'Failed to mint Realtime token.';
-  for (const candidateVoice of candidates) {
-    const res = await fetch(`${config.apiBaseUrl}/realtime/client_secrets`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${trimmedKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        session: {
-          type: 'realtime',
-          model: config.realtimeModel,
-          audio: {
-            output: {
-              voice: candidateVoice,
-            },
-          },
-        },
-      }),
-    });
-
-    if (res.ok) {
-      const data = (await res.json()) as ClientSecretResponse;
-      const ephemeral = data.value ?? data.client_secret?.value;
-      if (ephemeral) {
-        return { token: ephemeral, resolvedVoice: candidateVoice };
-      }
-    } else {
-      const text = await res.text();
-      lastError = `Failed to mint Realtime token (${res.status}): ${text || res.statusText}`;
-    }
-  }
-
-  throw new Error(lastError);
-}
-
-function buildWebRtcSessionUpdate(
-  config: ModelEnvConfig,
-  context: ExpoConnectContext,
-  resolvedVoice: string,
-) {
-  const cefr = context.pedagogy?.proficiency?.cefr;
-  const silenceDurationMs = cefr ? getCefrVadSilenceMs(cefr) : config.vadSilenceMs;
-  const eagerness = cefr ? getCefrVadEagerness(cefr) : config.turnDetectionEagerness;
-
-  const voiceInputMode = context.voiceInputMode ?? 'ptt';
-  const turnDetection =
-    voiceInputMode === 'ptt'
-      ? null
-      : config.turnDetection === 'server_vad'
-        ? {
-            type: 'server_vad',
-            threshold: config.vadThreshold,
-            prefix_padding_ms: 300,
-            silence_duration_ms: silenceDurationMs,
-          }
-        : {
-            type: 'semantic_vad',
-            eagerness,
-          };
-
-  const noiseReduction = config.noiseReduction === 'none' ? null : { type: config.noiseReduction };
-
-  return {
-    type: 'session.update',
-    session: {
-      type: 'realtime',
-      model: config.realtimeModel,
-      instructions: buildInstructions(
-        context.learningLanguage,
-        context.memory,
-        context.scene,
-        context.pedagogy,
-      ),
-      audio: {
-        input: {
-          noise_reduction: noiseReduction,
-          transcription: { model: config.transcriptionModel },
-          turn_detection: turnDetection,
-        },
-        output: {
-          voice: resolvedVoice,
-        },
-      },
-      tools: REALTIME_TOOLS,
-      tool_choice: 'auto',
-    },
-  };
-}
-
 const NativeWebView = WebView as unknown as ComponentType<
   WebViewProps & { ref?: Ref<WebView> }
 >;
@@ -725,7 +594,7 @@ export const ExpoRealtimeBridge = forwardRef<ExpoRealtimeHandle, ExpoRealtimeBri
 
           const preferredVoice =
             context.voiceOverride || resolveVoiceForLanguage(context.learningLanguage, config);
-          const { token, resolvedVoice } = await mintEphemeralToken(
+          const { token, resolvedVoice } = await mintRealtimeEphemeralSecret(
             config,
             apiKey,
             context,
@@ -855,32 +724,12 @@ export const ExpoRealtimeBridge = forwardRef<ExpoRealtimeHandle, ExpoRealtimeBri
         if (!trimmed) {
           return;
         }
-        dispatchToWebView({
-          type: 'send',
-          payload: {
-            type: 'conversation.item.create',
-            item: {
-              type: 'message',
-              role: 'user',
-              content: [{ type: 'input_text', text: trimmed }],
-            },
-          },
-        });
+        dispatchToWebView({ type: 'send', payload: buildUserInputTextEvent(trimmed) });
         dispatchToWebView({ type: 'send', payload: { type: 'response.create' } });
       },
 
       sendToolOutput(callId, output, triggerResponse = true) {
-        dispatchToWebView({
-          type: 'send',
-          payload: {
-            type: 'conversation.item.create',
-            item: {
-              type: 'function_call_output',
-              call_id: callId,
-              output: JSON.stringify(output),
-            },
-          },
-        });
+        dispatchToWebView({ type: 'send', payload: buildToolOutputEvent(callId, output) });
         if (triggerResponse) {
           dispatchToWebView({ type: 'send', payload: { type: 'response.create' } });
         }
@@ -891,49 +740,25 @@ export const ExpoRealtimeBridge = forwardRef<ExpoRealtimeHandle, ExpoRealtimeBri
       },
 
       notifySceneItemTapped(item) {
-        const prompt = `[Scene Tap] The user tapped "${item.id}" ("${item.targetWord}", meaning "${item.translation}", example: "${item.examplePhrase}"). React warmly in the target language, say the word clearly, and invite them to try using it.`;
         dispatchToWebView({
           type: 'send',
-          payload: {
-            type: 'conversation.item.create',
-            item: {
-              type: 'message',
-              role: 'user',
-              content: [{ type: 'input_text', text: prompt }],
-            },
-          },
+          payload: buildUserInputTextEvent(buildSceneTapCueText(item)),
         });
         dispatchToWebView({ type: 'send', payload: { type: 'response.create' } });
       },
 
       sendBriefingDiscussionCue(briefing) {
-        const prompt = `[Briefing finished: "${briefing.title}" (${briefing.targetCefr}) about "${briefing.topic}". React warmly in ${briefing.language} and ask the learner this follow-up question: "${briefing.comprehensionPrompt}"]`;
         dispatchToWebView({
           type: 'send',
-          payload: {
-            type: 'conversation.item.create',
-            item: {
-              type: 'message',
-              role: 'user',
-              content: [{ type: 'input_text', text: prompt }],
-            },
-          },
+          payload: buildUserInputTextEvent(buildBriefingDiscussionCueText(briefing)),
         });
         dispatchToWebView({ type: 'send', payload: { type: 'response.create' } });
       },
 
       sendWelcomeGreetingCue(language, cefr) {
-        const prompt = `[Onboarding complete: the learner chose ${language} at level ${cefr}. Give a short, warm 1-2 sentence welcome greeting in ${language} matched to ${cefr} and ask an easy opening question.]`;
         dispatchToWebView({
           type: 'send',
-          payload: {
-            type: 'conversation.item.create',
-            item: {
-              type: 'message',
-              role: 'user',
-              content: [{ type: 'input_text', text: prompt }],
-            },
-          },
+          payload: buildUserInputTextEvent(buildWelcomeGreetingCueText(language, cefr)),
         });
         dispatchToWebView({ type: 'send', payload: { type: 'response.create' } });
       },

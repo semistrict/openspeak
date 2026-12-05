@@ -7,9 +7,14 @@ import {
   type GestureResponderEvent,
   type LayoutChangeEvent,
 } from 'react-native';
-import { resolveActiveBriefingSegmentIndex } from '@openspeak/core';
+import {
+  formatClock,
+  resolveActiveBriefingSegmentIndex,
+  type BriefingSegment,
+  type ListeningBriefing,
+  type PhraseSegment,
+} from '@openspeak/core';
 import { fonts, theme } from '../theme';
-import type { BriefingSegment, ListeningBriefing, PhraseSegment } from '../types';
 import {
   ChevronIcon,
   CloseIcon,
@@ -46,13 +51,6 @@ interface ActiveBriefingPhrase {
   phraseIndex: number;
   phrase: PhraseSegment;
   segmentTranslation: string;
-}
-
-function formatClock(ms: number): string {
-  const totalSec = Math.max(0, Math.floor(ms / 1000));
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
-  return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
 }
 
 export function BriefingCard({

@@ -7,38 +7,9 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import type { CefrLevel } from '@openspeak/core';
+import { ONBOARDING_LANGUAGES, ONBOARDING_LEVELS, type CefrLevel } from '@openspeak/core';
 import { fonts, theme } from '../theme';
 import { VoiceBuddy, type BuddyMood } from './VoiceBuddy';
-
-interface LanguageOption {
-  value: string;
-  native: string;
-  label: string;
-}
-
-const LANGUAGES: readonly LanguageOption[] = [
-  { value: 'Spanish', native: 'Español', label: 'Spanish' },
-  { value: 'Japanese', native: '日本語', label: 'Japanese' },
-  { value: 'French', native: 'Français', label: 'French' },
-  { value: 'German', native: 'Deutsch', label: 'German' },
-  { value: 'Italian', native: 'Italiano', label: 'Italian' },
-  { value: 'Korean', native: '한국어', label: 'Korean' },
-  { value: 'Portuguese', native: 'Português', label: 'Portuguese' },
-  { value: 'Chinese', native: '中文', label: 'Chinese' },
-];
-
-interface LevelOption {
-  cefr: CefrLevel;
-  title: string;
-  sub: string;
-}
-
-const LEVELS: readonly LevelOption[] = [
-  { cefr: 'A0', title: 'Brand new', sub: 'Start from zero' },
-  { cefr: 'A2', title: 'Some basics', sub: 'Simple chats' },
-  { cefr: 'B2', title: 'Conversational', sub: 'Natural flow' },
-];
 
 interface OnboardingStageProps {
   buddyMood: BuddyMood;
@@ -58,7 +29,7 @@ export function OnboardingStage({
   const [selectedCefr, setSelectedCefr] = useState<CefrLevel>('A2');
 
   const effectiveLanguage = customLang.trim() || selectedLang;
-  const matchedOption = LANGUAGES.find(
+  const matchedOption = ONBOARDING_LANGUAGES.find(
     l => l.value.toLowerCase() === effectiveLanguage.toLowerCase(),
   );
   const ctaLabel = matchedOption ? matchedOption.native : effectiveLanguage;
@@ -87,7 +58,7 @@ export function OnboardingStage({
         </View>
 
         <View style={styles.langGrid}>
-          {LANGUAGES.map(lang => {
+          {ONBOARDING_LANGUAGES.map(lang => {
             const isSelected = !customLang.trim() && selectedLang === lang.value;
             return (
               <Pressable
@@ -122,7 +93,7 @@ export function OnboardingStage({
         <View style={styles.levelSection}>
           <Text style={styles.sectionLabel}>YOUR LEVEL</Text>
           <View style={styles.levelRow}>
-            {LEVELS.map(lvl => {
+            {ONBOARDING_LEVELS.map(lvl => {
               const isSelected = selectedCefr === lvl.cefr;
               return (
                 <Pressable

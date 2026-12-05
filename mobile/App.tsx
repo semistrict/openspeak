@@ -18,24 +18,25 @@ import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import {
   API_KEY_SECRET,
   AUTH_TOKEN_SECRET,
+  ENV,
   fetchCurrentUser,
+  formatAccountHeaderLabel,
   getActiveProficiency,
   OpenSpeakController,
   resolveVoiceForLanguage,
   type AudioPlaybackAdapter,
   type VoiceTransportAdapter,
 } from '@openspeak/core';
-import { ChatView } from '../src/components/ChatView';
-import { OnboardingStage } from '../src/components/OnboardingStage';
-import { SceneStage } from '../src/components/SceneStage';
-import { SettingsModal } from '../src/components/SettingsModal';
-import { VoiceBar } from '../src/components/VoiceBar';
-import { VoiceBuddy, type BuddyMood } from '../src/components/VoiceBuddy';
-import { ENV } from '../src/config/env';
-import { fonts, theme } from '../src/theme';
+import { ChatView } from './src/components/ChatView';
+import { OnboardingStage } from './src/components/OnboardingStage';
+import { SceneStage } from './src/components/SceneStage';
+import { SettingsModal } from './src/components/SettingsModal';
+import { VoiceBar } from './src/components/VoiceBar';
+import type { BuddyMood } from './src/components/VoiceBuddy';
 import { ExpoRealtimeBridge, type ExpoRealtimeHandle } from './src/ExpoRealtimeBridge';
 import { expoStorage } from './src/expoStorage';
 import { MobileBriefingCard } from './src/MobileBriefingCard';
+import { fonts, theme } from './src/theme';
 
 const APP_ICON = require('./assets/icon.png');
 
@@ -360,13 +361,7 @@ function OpenSpeakMobileApp() {
     bridgeRef.current?.sendTextMessage(clean);
   };
 
-  const accountButtonLabel = authUser
-    ? authUser.email.startsWith('usr_')
-      ? 'Account'
-      : authUser.email.split('@')[0] || 'Account'
-    : !hasCredentials
-      ? 'Sign In'
-      : 'Settings';
+  const accountButtonLabel = formatAccountHeaderLabel(authUser, hasCredentials);
 
   const showAuthGate = hydrated && Boolean(config.tokenServerUrl) && !authUser;
   const showOnboarding =
@@ -588,6 +583,7 @@ function OpenSpeakMobileApp() {
 
       {showSettings ? (
         <SettingsModal
+          config={config}
           apiKey={storedApiKey}
           chat={chat}
           isCompressing={isCompressing}

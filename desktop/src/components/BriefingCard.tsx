@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import {
   fetchBriefingAudioArrayBuffer,
+  formatClock,
   resolveActiveBriefingSegmentIndex,
   type BriefingSegment,
   type ListeningBriefing,
@@ -37,13 +38,6 @@ interface ActiveBriefingPhrase {
   phraseIndex: number;
   phrase: PhraseSegment;
   segmentTranslation: string;
-}
-
-function formatClock(ms: number): string {
-  const totalSec = Math.max(0, Math.floor(ms / 1000));
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
-  return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
 export function BriefingCard({
