@@ -32,6 +32,7 @@ it("exposes public /health and blocks unauthenticated API requests with 401", as
 	expect(body.authMode).toBe("bouncer");
 	expect(body.authModes).toEqual(["bouncer", "magic-link"]);
 	expect(body.bouncerIssuer).toBe("https://bouncer.semistrict.com");
+	expect(body.inviteOnly).toBe(true);
 	expect(body.emailFrom).toBe("login@mail.semistrict.com");
 	expect(body.models.realtime).toBe("gpt-realtime-2.1");
 	expect(body.models.subagent).toBe("gpt-6.2-sol");

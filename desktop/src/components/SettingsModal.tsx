@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { isWebRuntime } from '../platform/webBridge';
 import { CloseIcon } from './Icons';
 import {
   addInvite,
@@ -218,6 +219,10 @@ export function SettingsModal({
   }, [authUser, bouncerSession, config, onSignedIn]);
 
   const handleStartBouncerLogin = async () => {
+    if (isWebRuntime()) {
+      window.location.href = '/auth/bouncer/login';
+      return;
+    }
     setBouncerBusy(true);
     setAuthError(null);
     setAuthStatus(null);

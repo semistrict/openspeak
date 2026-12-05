@@ -17,7 +17,7 @@
     "server": "node server/index.ts",
     "worker:dev": "pnpm --dir worker dev",
     "worker:build": "pnpm --dir worker build",
-    "worker:deploy": "pnpm --dir worker deploy",
+    "worker:deploy": "pnpm --filter openspeak-desktop build && pnpm --dir worker exec cf deploy",
     "worker:test": "pnpm --dir worker test",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",

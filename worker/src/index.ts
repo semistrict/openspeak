@@ -15,8 +15,12 @@ import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/stora
 import { AuthDO } from "./auth/AuthDO.ts";
 import {
 	DEFAULT_BOUNCER_ISSUER,
+	exchangeBouncerWebCode,
 	pollBouncerDeviceFlow,
+	signPkceCookie,
 	startBouncerDeviceFlow,
+	startBouncerWebAuth,
+	verifyPkceCookie,
 	type BouncerConfig,
 } from "./auth/bouncer.ts";
 import { verifyJwt } from "./auth/crypto.ts";
@@ -1248,6 +1252,41 @@ export class OpenSpeakDO extends DurableObject<Env> {
 	}
 }
 
+const PKCE_COOKIE_NAME = "openspeak_bouncer_pkce";
+
+function readCookie(request: Request, name: string): string | undefined {
+	const header = request.headers.get("cookie") ?? "";
+	for (const part of header.split(";")) {
+		const idx = part.indexOf("=");
+		if (idx <= 0) {
+			continue;
+		}
+		if (part.slice(0, idx).trim() === name) {
+			return decodeURIComponent(part.slice(idx + 1).trim());
+		}
+	}
+	return undefined;
+}
+
+function isProtectedApiPath(pathname: string): boolean {
+	return (
+		pathname === "/auth/me" ||
+		pathname === "/admin/invites" ||
+		pathname === "/session" ||
+		pathname === "/state" ||
+		pathname.startsWith("/state/") ||
+		pathname === "/subagent" ||
+		pathname === "/translate-turn" ||
+		pathname === "/tts" ||
+		pathname === "/transcribe" ||
+		pathname === "/briefings" ||
+		pathname.startsWith("/briefings/") ||
+		pathname.startsWith("/proficiency/") ||
+		pathname.startsWith("/pedagogy/") ||
+		pathname.startsWith("/ambient/")
+	);
+}
+
 export default {
 	async fetch(request: Request): Promise<Response> {
 		if (request.method === "OPTIONS") {
@@ -1257,7 +1296,7 @@ export default {
 		const url = new URL(request.url);
 
 		// Public health check (no user data exposed)
-		if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/health")) {
+		if (request.method === "GET" && url.pathname === "/health") {
 			return jsonResponse({
 				ok: true,
 				runtime: "cloudflare-durable-object",
@@ -1295,6 +1334,112 @@ export default {
 				requestUsername: true,
 			};
 		};
+
+		// Public Bouncer OIDC Web PKCE Redirect Flow (for https://openspeak.semistrict.com PWA)
+		if (request.method === "GET" && url.pathname === "/auth/bouncer/login") {
+			const jwtSecret = env.JWT_SECRET?.trim();
+			if (!jwtSecret) {
+				return errorResponse("Server auth is not configured (JWT_SECRET missing).", 500);
+			}
+			try {
+				const redirectUri = `${url.origin}/auth/bouncer/callback`;
+				const started = await startBouncerWebAuth({
+					config: buildBouncerConfig(),
+					redirectUri,
+				});
+				const cookieVal = await signPkceCookie(
+					{
+						state: started.state,
+						codeVerifier: started.codeVerifier,
+						configId: started.configId,
+						exp: Math.floor(Date.now() / 1000) + 600,
+					},
+					jwtSecret,
+				);
+				const isHttps = url.protocol === "https:";
+				const cookieAttrs = [
+					`${PKCE_COOKIE_NAME}=${encodeURIComponent(cookieVal)}`,
+					"HttpOnly",
+					"SameSite=Lax",
+					"Path=/auth/bouncer",
+					"Max-Age=600",
+					...(isHttps ? ["Secure"] : []),
+				].join("; ");
+
+				return new Response(null, {
+					status: 302,
+					headers: {
+						Location: started.authorizeUrl,
+						"Set-Cookie": cookieAttrs,
+						"Cache-Control": "no-store",
+					},
+				});
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : "Could not start Bouncer login.";
+				return Response.redirect(
+					`${url.origin}/#auth_error=${encodeURIComponent(msg)}`,
+					302,
+				);
+			}
+		}
+
+		if (request.method === "GET" && url.pathname === "/auth/bouncer/callback") {
+			const jwtSecret = env.JWT_SECRET?.trim();
+			const clearCookie = `${PKCE_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/auth/bouncer; Max-Age=0`;
+			const redirectWithError = (msg: string) =>
+				new Response(null, {
+					status: 302,
+					headers: {
+						Location: `${url.origin}/#auth_error=${encodeURIComponent(msg)}`,
+						"Set-Cookie": clearCookie,
+						"Cache-Control": "no-store",
+					},
+				});
+
+			if (!jwtSecret) {
+				return redirectWithError("Server auth is not configured.");
+			}
+
+			const oauthError = url.searchParams.get("error");
+			if (oauthError) {
+				const desc = url.searchParams.get("error_description") || oauthError;
+				return redirectWithError(desc);
+			}
+
+			const code = url.searchParams.get("code")?.trim() || "";
+			const returnedState = url.searchParams.get("state")?.trim() || "";
+			if (!code || !returnedState) {
+				return redirectWithError("Missing authorization code from Bouncer.");
+			}
+
+			const pkce = await verifyPkceCookie(readCookie(request, PKCE_COOKIE_NAME), jwtSecret);
+			if (!pkce || pkce.state !== returnedState) {
+				return redirectWithError("Sign-in session expired or state mismatch. Please try again.");
+			}
+
+			try {
+				const result = await exchangeBouncerWebCode({
+					config: buildBouncerConfig(),
+					code,
+					redirectUri: `${url.origin}/auth/bouncer/callback`,
+					codeVerifier: pkce.codeVerifier,
+					configId: pkce.configId,
+					jwtSecret,
+				});
+				return new Response(null, {
+					status: 302,
+					headers: {
+						Location: `${url.origin}/#bouncer_token=${encodeURIComponent(result.token)}`,
+						"Set-Cookie": clearCookie,
+						"Cache-Control": "no-store",
+					},
+				});
+			} catch (err) {
+				return redirectWithError(
+					err instanceof Error ? err.message : "Bouncer verification failed.",
+				);
+			}
+		}
 
 		// Public Bouncer OIDC Device Flow routes (Post-Quantum ML-DSA-65 verified)
 		if (request.method === "POST" && url.pathname === "/auth/bouncer/device/start") {
@@ -1350,7 +1495,12 @@ export default {
 			return authStub.fetch(forwarded);
 		}
 
-		// Every other endpoint requires a valid signed JWT belonging to an invited email
+		// Serve static PWA assets for non-API GET requests when ASSETS binding is present
+		if (request.method === "GET" && !isProtectedApiPath(url.pathname) && env.ASSETS) {
+			return env.ASSETS.fetch(request);
+		}
+
+		// Every API endpoint requires a valid signed JWT belonging to an approved user
 		const authHeader = request.headers.get("authorization")?.trim() ?? "";
 		const bearer = authHeader.toLowerCase().startsWith("bearer ")
 			? authHeader.slice(7).trim()

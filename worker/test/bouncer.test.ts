@@ -1,9 +1,13 @@
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import { describe, expect, it } from "vitest";
 import {
+	exchangeBouncerWebCode,
 	pollBouncerDeviceFlow,
+	signPkceCookie,
 	startBouncerDeviceFlow,
+	startBouncerWebAuth,
 	verifyBouncerIdTokenWithJwks,
+	verifyPkceCookie,
 	type BouncerJwksDocument,
 } from "../src/auth/bouncer.ts";
 import { verifyJwt } from "../src/auth/crypto.ts";
@@ -205,5 +209,107 @@ describe("Bouncer Post-Quantum ML-DSA-65 device login", () => {
 			expect(verified?.sub).toBe("usr_openspeak_42");
 			expect(verified?.provider).toBe("bouncer");
 		}
+	});
+
+	it("runs web PKCE OAuth redirect flow with waitlist enabled and signed PKCE cookie", async () => {
+		const { publicKey, secretKey } = ml_dsa65.keygen();
+		const nowSec = Math.floor(Date.now() / 1000);
+		const idToken = makeSignedMlDsaIdToken(
+			{
+				iss: "https://bouncer.test",
+				sub: "usr_web_1",
+				aud: "https://openspeak.semistrict.com",
+				config_id: "cfg_waitlist_1",
+				role: "admin",
+				username: "ramon",
+				iat: nowSec,
+				exp: nowSec + 3600,
+			},
+			secretKey,
+			"web-k1",
+		);
+
+		let registeredWaitlist = false;
+		const mockFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+			if (url === "https://bouncer.test/oauth/config") {
+				const body = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as {
+					waitlist?: boolean;
+					admins?: string[];
+				};
+				registeredWaitlist = Boolean(body.waitlist);
+				expect(body.admins).toEqual(["ramon@echophase.com"]);
+				return new Response(JSON.stringify({ config_id: "cfg_waitlist_1" }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			}
+			if (url === "https://bouncer.test/oauth/token") {
+				return new Response(JSON.stringify({ id_token: idToken }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			}
+			if (url === "https://bouncer.test/.well-known/jwks.json") {
+				return new Response(
+					JSON.stringify({
+						keys: [
+							{
+								kty: "AKP",
+								alg: "ML-DSA-65",
+								kid: "web-k1",
+								pub: toBase64Url(publicKey),
+								use: "sig",
+							},
+						],
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}
+			return new Response("Not found", { status: 404 });
+		};
+
+		const config = {
+			issuer: "https://bouncer.test",
+			origin: "https://openspeak.semistrict.com",
+			waitlist: true,
+			admins: ["ramon@echophase.com"],
+			requestUsername: true,
+			fetchFn: mockFetch,
+		};
+
+		const started = await startBouncerWebAuth({
+			config,
+			redirectUri: "https://openspeak.semistrict.com/auth/bouncer/callback",
+		});
+		expect(registeredWaitlist).toBe(true);
+		expect(started.authorizeUrl).toContain("https://bouncer.test/oauth/authorize?");
+		expect(started.authorizeUrl).toContain("code_challenge_method=S256");
+		expect(started.authorizeUrl).toContain("config_id=cfg_waitlist_1");
+
+		const cookie = await signPkceCookie(
+			{
+				state: started.state,
+				codeVerifier: started.codeVerifier,
+				configId: started.configId,
+				exp: nowSec + 600,
+			},
+			"cookie-secret",
+		);
+		const parsedCookie = await verifyPkceCookie(cookie, "cookie-secret");
+		expect(parsedCookie?.state).toBe(started.state);
+		expect(await verifyPkceCookie(`${cookie}tamper`, "cookie-secret")).toBeNull();
+
+		const exchanged = await exchangeBouncerWebCode({
+			config,
+			code: "auth_code_123",
+			redirectUri: "https://openspeak.semistrict.com/auth/bouncer/callback",
+			codeVerifier: started.codeVerifier,
+			configId: started.configId,
+			jwtSecret: "jwt-secret",
+		});
+		expect(exchanged.user.id).toBe("usr_web_1");
+		expect(exchanged.user.role).toBe("admin");
+		expect(exchanged.user.provider).toBe("bouncer");
 	});
 });

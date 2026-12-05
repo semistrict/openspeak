@@ -69,6 +69,11 @@ import { CloseIcon, HeadphonesIcon, LoadingDotsIcon, MicIcon, MicOffIcon } from 
 import { SceneStage } from './components/SceneStage';
 import { SettingsModal } from './components/SettingsModal';
 import type { BuddyMood } from './components/VoiceBuddy';
+import {
+  consumeBouncerCallbackHash,
+  isIosSafariNotInstalled,
+  isWebRuntime,
+} from './platform/webBridge';
 import { DesktopAmbientListener, DesktopRealtimeClient } from './webrtc/realtimeClient';
 
 const API_KEY_SECRET = 'openai_api_key';
@@ -409,7 +414,7 @@ export function App() {
   useEffect(() => {
     let cancelled = false;
     void (async () => {
-      const [rawEnv, loadedKey, loadedAuthToken, localChatRaw] = await Promise.all([
+      const [rawEnv, loadedKey, storedAuthToken, localChatRaw] = await Promise.all([
         window.openspeak.getEnv(),
         window.openspeak.getSecret(API_KEY_SECRET),
         window.openspeak.getSecret(AUTH_TOKEN_SECRET),
@@ -417,6 +422,16 @@ export function App() {
       ]);
       if (cancelled) {
         return;
+      }
+
+      const bouncerCallback = consumeBouncerCallbackHash();
+      let loadedAuthToken = storedAuthToken;
+      if (bouncerCallback.token) {
+        loadedAuthToken = bouncerCallback.token;
+        void window.openspeak.setSecret(AUTH_TOKEN_SECRET, bouncerCallback.token);
+      }
+      if (bouncerCallback.error) {
+        setErrorMessage(bouncerCallback.error);
       }
       const nextConfig = createModelEnvConfig(rawEnv);
       setConfig(nextConfig);
@@ -1604,7 +1619,7 @@ export function App() {
 
   // Automatically connect Realtime voice (in PTT standby by default) once app hydrates with credentials
   useEffect(() => {
-    if (!hydrated || !hasCredentials || sessionMode === 'ambient') {
+    if (!hydrated || !hasCredentials || sessionMode === 'ambient' || isWebRuntime()) {
       return;
     }
     if (autoConnectAttemptedRef.current) {
@@ -1908,6 +1923,44 @@ export function App() {
     Math.max(4, Math.round(4 + activeLevel * 10 * w)),
   );
 
+  if (isWebRuntime() && hydrated && !authUser) {
+    const showInstallTip = isIosSafariNotInstalled();
+    return (
+      <div className="app-shell">
+        <div className="auth-gate">
+          <img className="auth-gate-logo" src="./icon.png" alt="OpenSpeak" />
+          <div className="auth-gate-badge">Waitlist Protected · Bouncer</div>
+          <h1 className="auth-gate-title">OpenSpeak</h1>
+          <p className="auth-gate-sub">
+            Your playful real-time voice language tutor. Sign in with Bouncer to access your
+            sessions, stories, and vocabulary.
+          </p>
+          {errorMessage ? (
+            <div className="banner error" style={{ margin: 0, width: '100%' }}>
+              <span>{errorMessage}</span>
+              <button
+                className="banner-close"
+                onClick={() => setErrorMessage(null)}
+                aria-label="Dismiss error"
+              >
+                <CloseIcon size={12} />
+              </button>
+            </div>
+          ) : null}
+          <a className="btn-primary auth-gate-btn" href="/auth/bouncer/login">
+            Sign in with Bouncer
+          </a>
+          {showInstallTip ? (
+            <div className="auth-gate-tip">
+              Tip: In Safari, tap <strong>Share</strong> → <strong>Add to Home Screen</strong> to
+              install OpenSpeak like an app.
+            </div>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="app-shell">
       <header className="header">
@@ -2089,7 +2142,9 @@ export function App() {
                     ? 'Release to Send'
                     : 'Hold to Talk'
                   : hasCredentials
-                    ? 'Reconnect'
+                    ? isWebRuntime()
+                      ? 'Tap to Connect'
+                      : 'Reconnect'
                     : 'Sign In to Talk'}
             </button>
           ) : (

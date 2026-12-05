@@ -9,7 +9,7 @@
  */
 
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
-import { signJwt } from "./crypto.ts";
+import { randomUrlToken, signJwt } from "./crypto.ts";
 
 export const DEFAULT_BOUNCER_ISSUER = "https://bouncer.semistrict.com";
 const ML_DSA_65_ALG = "ML-DSA-65";
@@ -76,6 +76,14 @@ export type BouncerDevicePollResult =
 				provider: "bouncer";
 			};
 	  };
+
+function base64UrlEncode(bytes: Uint8Array): string {
+	let binary = "";
+	for (const b of bytes) {
+		binary += String.fromCharCode(b);
+	}
+	return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
 
 function base64UrlDecode(input: string): Uint8Array {
 	const padded =
@@ -400,4 +408,221 @@ export async function pollBouncerDeviceFlow(params: {
 			provider: "bouncer",
 		},
 	};
+}
+
+export interface BouncerWebAuthStartResult {
+	authorizeUrl: string;
+	state: string;
+	codeVerifier: string;
+	configId: string;
+}
+
+/**
+ * Starts a standard OIDC Authorization Code + PKCE S256 redirect flow for the
+ * web/PWA client (`https://openspeak.semistrict.com/auth/bouncer/login`).
+ */
+export async function startBouncerWebAuth(params: {
+	config: BouncerConfig;
+	redirectUri: string;
+}): Promise<BouncerWebAuthStartResult> {
+	const issuer = normalizeIssuer(params.config.issuer);
+	const configId = await registerBouncerConfig(params.config);
+	const state = randomUrlToken(24);
+	const codeVerifier = randomUrlToken(48);
+	const challengeDigest = new Uint8Array(
+		await crypto.subtle.digest("SHA-256", encoder.encode(codeVerifier)),
+	);
+	const codeChallenge = base64UrlEncode(challengeDigest);
+
+	const authUrl = new URL(`${issuer}/oauth/authorize`);
+	authUrl.searchParams.set("response_type", "code");
+	authUrl.searchParams.set("client_id", params.config.origin);
+	authUrl.searchParams.set("redirect_uri", params.redirectUri);
+	authUrl.searchParams.set("scope", "openid offline_access");
+	authUrl.searchParams.set("state", state);
+	authUrl.searchParams.set("code_challenge", codeChallenge);
+	authUrl.searchParams.set("code_challenge_method", "S256");
+	authUrl.searchParams.set("config_id", configId);
+
+	return {
+		authorizeUrl: authUrl.toString(),
+		state,
+		codeVerifier,
+		configId,
+	};
+}
+
+/**
+ * Exchanges the authorization code returned by Bouncer's `/oauth/authorize`,
+ * cryptographically verifies the `ML-DSA-65` `id_token` against JWKS + `config_id`,
+ * and mints a signed OpenSpeak session JWT.
+ */
+export async function exchangeBouncerWebCode(params: {
+	config: BouncerConfig;
+	code: string;
+	redirectUri: string;
+	codeVerifier: string;
+	configId?: string;
+	jwtSecret: string;
+}): Promise<{
+	token: string;
+	user: {
+		id: string;
+		email: string;
+		role: "admin" | "member";
+		provider: "bouncer";
+	};
+}> {
+	const issuer = normalizeIssuer(params.config.issuer);
+	const fetchImpl = getBoundFetch(params.config.fetchFn);
+
+	const body = new URLSearchParams();
+	body.set("grant_type", "authorization_code");
+	body.set("code", params.code);
+	body.set("redirect_uri", params.redirectUri);
+	body.set("client_id", params.config.origin);
+	body.set("code_verifier", params.codeVerifier);
+
+	const res = await fetchImpl(`${issuer}/oauth/token`, {
+		method: "POST",
+		headers: {
+			"Content-Type": "application/x-www-form-urlencoded",
+			Accept: "application/json",
+		},
+		body: body.toString(),
+	});
+	const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+	if (!res.ok) {
+		const msg =
+			typeof data.error_description === "string"
+				? data.error_description
+				: typeof data.error === "string"
+					? data.error
+					: `Bouncer code exchange failed (${res.status}).`;
+		throw new Error(msg);
+	}
+
+	const idToken = typeof data.id_token === "string" ? data.id_token : "";
+	if (!idToken) {
+		throw new Error("Bouncer token response did not include an id_token.");
+	}
+
+	const verifyWithJwks = async (forceRefresh: boolean): Promise<BouncerIdTokenClaims> => {
+		const jwks = await fetchJwks(issuer, fetchImpl, forceRefresh);
+		return verifyBouncerIdTokenWithJwks(idToken, jwks, {
+			issuer,
+			audience: params.config.origin,
+			expectedConfigId: params.configId,
+		});
+	};
+
+	let claims: BouncerIdTokenClaims;
+	try {
+		claims = await verifyWithJwks(false);
+	} catch (err) {
+		if ((err as Error & { code?: string })?.code === "unknown_kid") {
+			claims = await verifyWithJwks(true);
+		} else {
+			throw err;
+		}
+	}
+
+	const role: "admin" | "member" =
+		claims.role === "admin" || (Array.isArray(claims.roles) && claims.roles.includes("admin"))
+			? "admin"
+			: "member";
+	const displayHandle = claims.username?.trim() || claims.name?.trim() || claims.sub;
+
+	const sessionJwt = await signJwt(
+		{
+			sub: claims.sub,
+			email: displayHandle,
+			role,
+			provider: "bouncer",
+		},
+		params.jwtSecret,
+	);
+
+	return {
+		token: sessionJwt,
+		user: {
+			id: claims.sub,
+			email: displayHandle,
+			role,
+			provider: "bouncer",
+		},
+	};
+}
+
+/**
+ * Signs a short-lived HMAC-SHA256 cookie payload for stateless PKCE state tracking.
+ */
+export async function signPkceCookie(
+	payload: { state: string; codeVerifier: string; configId: string; exp: number },
+	secret: string,
+): Promise<string> {
+	const dataB64 = base64UrlEncode(encoder.encode(JSON.stringify(payload)));
+	const key = await crypto.subtle.importKey(
+		"raw",
+		encoder.encode(secret),
+		{ name: "HMAC", hash: "SHA-256" },
+		false,
+		["sign"],
+	);
+	const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(dataB64)));
+	return `${dataB64}.${base64UrlEncode(sig)}`;
+}
+
+export async function verifyPkceCookie(
+	raw: string | undefined,
+	secret: string,
+): Promise<{ state: string; codeVerifier: string; configId: string; exp: number } | null> {
+	if (!raw) {
+		return null;
+	}
+	const parts = raw.split(".");
+	if (parts.length !== 2 || !parts[0] || !parts[1]) {
+		return null;
+	}
+	try {
+		const key = await crypto.subtle.importKey(
+			"raw",
+			encoder.encode(secret),
+			{ name: "HMAC", hash: "SHA-256" },
+			false,
+			["verify"],
+		);
+		const valid = await crypto.subtle.verify(
+			"HMAC",
+			key,
+			base64UrlDecode(parts[1]),
+			encoder.encode(parts[0]),
+		);
+		if (!valid) {
+			return null;
+		}
+		const parsed = decodeBase64UrlJson<{
+			state?: string;
+			codeVerifier?: string;
+			configId?: string;
+			exp?: number;
+		}>(parts[0]);
+		if (
+			!parsed.state ||
+			!parsed.codeVerifier ||
+			!parsed.configId ||
+			typeof parsed.exp !== "number" ||
+			parsed.exp < Math.floor(Date.now() / 1000)
+		) {
+			return null;
+		}
+		return {
+			state: parsed.state,
+			codeVerifier: parsed.codeVerifier,
+			configId: parsed.configId,
+			exp: parsed.exp,
+		};
+	} catch {
+		return null;
+	}
 }

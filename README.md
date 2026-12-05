@@ -4,6 +4,7 @@ An open-source, real-time voice language-learning companion for **macOS** (Elect
 
 ## Features
 
+- **Web & iOS Home Screen PWA (`https://openspeak.semistrict.com`)**: Hosted directly on Cloudflare Workers Static Assets — open in Safari on iPhone and tap **Share → Add to Home Screen** for a full-screen standalone app.
 - **Real-time Voice Immersion (`gpt-realtime-2.1`)**: Speak naturally (Push-to-Talk by default or hands-free VAD) in any language with an adaptive tutor that speaks only in your target language.
 - **In-Context Forked Translations (`@earendil-works/pi-durable` + `gpt-6.2-sol`)**: When you speak in English or mix languages, a background agent continuously shadowing the conversation forks at your exact turn to produce a natural, context-aware target-language phrasing.
 - **Native-Speaker Speak Aloud (`gpt-realtime-2.1-mini`)**: Hear your translations, any clicked phrase, or any tutor reply pronounced verbatim by a native voice, cached in Durable Object SQLite.

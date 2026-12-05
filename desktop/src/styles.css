@@ -1329,6 +1329,134 @@ html, body, #root {
   cursor: not-allowed;
 }
 
+/* Web / iOS Home Screen PWA layout overrides */
+html[data-platform="web"],
+html[data-platform="web"] body,
+html[data-platform="web"] #root {
+  height: 100dvh;
+  min-height: 100dvh;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html[data-platform="web"] #root {
+  display: flex;
+  justify-content: center;
+  background-color: #EFE8D8;
+  background-image: radial-gradient(rgba(28, 25, 23, 0.08) 1px, transparent 1px);
+  background-size: 16px 16px;
+}
+
+html[data-platform="web"] .app-shell {
+  width: 100%;
+  max-width: 440px;
+  height: 100dvh;
+  position: relative;
+}
+
+@media (min-width: 540px) {
+  html[data-platform="web"] #root {
+    padding: 16px 0;
+  }
+  html[data-platform="web"] .app-shell {
+    height: calc(100dvh - 32px);
+    max-height: 900px;
+    border-radius: 28px;
+    border: 2.5px solid var(--ink);
+    box-shadow: 0 12px 36px rgba(28, 25, 23, 0.16), 0 5px 0 var(--ink);
+    overflow: hidden;
+  }
+}
+
+html[data-platform="web"] .header {
+  -webkit-app-region: no-drag;
+  padding-top: max(12px, env(safe-area-inset-top));
+}
+
+html[data-platform="web"] .voice-bar {
+  padding-bottom: max(14px, env(safe-area-inset-bottom));
+}
+
+html[data-platform="web"] .phrase-popover {
+  max-width: 412px;
+  margin: 0 auto;
+  bottom: calc(104px + env(safe-area-inset-bottom));
+}
+
+/* Waitlist / Bouncer Sign-In Gate (Web PWA) */
+.auth-gate {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: max(28px, env(safe-area-inset-top)) 24px max(28px, env(safe-area-inset-bottom));
+  gap: 14px;
+}
+
+.auth-gate-logo {
+  width: 96px;
+  height: 96px;
+  border-radius: 24px;
+  border: 3px solid var(--ink);
+  box-shadow: 0 5px 0 var(--ink);
+  object-fit: cover;
+}
+
+.auth-gate-badge {
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: var(--sun);
+  border: 2px solid var(--ink);
+  box-shadow: 0 2px 0 var(--ink);
+  font-family: var(--font-display);
+  font-size: 11px;
+  font-weight: 800;
+  color: var(--ink);
+  letter-spacing: 0.02em;
+}
+
+.auth-gate-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 28px;
+  font-weight: 900;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+
+.auth-gate-sub {
+  margin: 0;
+  max-width: 300px;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--ink-soft);
+}
+
+.auth-gate-btn {
+  width: 100%;
+  max-width: 280px;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 6px;
+  flex: 0 0 auto;
+}
+
+.auth-gate-tip {
+  margin-top: 10px;
+  max-width: 310px;
+  padding: 10px 14px;
+  border-radius: 16px;
+  background: var(--surface);
+  border: 2px dashed rgba(28, 25, 23, 0.4);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-soft);
+}
+
 /* Settings: My Learning & Profile Card */
 .learning-card {
   background: var(--surface);
