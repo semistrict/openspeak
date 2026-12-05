@@ -56,7 +56,7 @@ describe("Bouncer Post-Quantum ML-DSA-65 device login", () => {
 				aud: "https://openspeak.example",
 				config_id: "cfg_123",
 				role: "admin",
-				username: "ramon",
+				preferred_username: "ramon",
 				iat: nowSec,
 				exp: nowSec + 3600,
 			},
@@ -72,7 +72,7 @@ describe("Bouncer Post-Quantum ML-DSA-65 device login", () => {
 		});
 		expect(claims.sub).toBe("usr_abc123");
 		expect(claims.role).toBe("admin");
-		expect(claims.username).toBe("ramon");
+		expect(claims.preferred_username).toBe("ramon");
 
 		// Tampering payload must fail ML-DSA-65 verification
 		const parts = idToken.split(".");
@@ -110,7 +110,7 @@ describe("Bouncer Post-Quantum ML-DSA-65 device login", () => {
 				aud: "https://openspeak-server.test",
 				config_id: "cfg_os_1",
 				role: "member",
-				username: "parakeet",
+				preferred_username: "parakeet",
 				iat: nowSec,
 				exp: nowSec + 3600,
 			},
@@ -221,7 +221,7 @@ describe("Bouncer Post-Quantum ML-DSA-65 device login", () => {
 				aud: "https://openspeak.semistrict.com",
 				config_id: "cfg_waitlist_1",
 				role: "admin",
-				username: "ramon",
+				preferred_username: "ramon",
 				iat: nowSec,
 				exp: nowSec + 3600,
 			},

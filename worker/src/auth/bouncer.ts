@@ -50,8 +50,10 @@ export interface BouncerIdTokenClaims {
 	config_id?: string;
 	role?: string;
 	roles?: string[];
+	preferred_username?: string;
 	username?: string;
 	name?: string;
+	given_name?: string;
 }
 
 export interface BouncerDeviceStartResponse {
@@ -384,8 +386,10 @@ export async function pollBouncerDeviceFlow(params: {
 			? "admin"
 			: "member";
 	const displayHandle =
+		claims.preferred_username?.trim() ||
 		claims.username?.trim() ||
 		claims.name?.trim() ||
+		claims.given_name?.trim() ||
 		claims.sub;
 
 	const sessionJwt = await signJwt(
@@ -531,7 +535,12 @@ export async function exchangeBouncerWebCode(params: {
 		claims.role === "admin" || (Array.isArray(claims.roles) && claims.roles.includes("admin"))
 			? "admin"
 			: "member";
-	const displayHandle = claims.username?.trim() || claims.name?.trim() || claims.sub;
+	const displayHandle =
+		claims.preferred_username?.trim() ||
+		claims.username?.trim() ||
+		claims.name?.trim() ||
+		claims.given_name?.trim() ||
+		claims.sub;
 
 	const sessionJwt = await signJwt(
 		{
