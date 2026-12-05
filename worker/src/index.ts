@@ -1,4 +1,5 @@
 import { DurableObject, env } from "cloudflare:workers";
+import { BouncerClient, DEFAULT_BOUNCER_ISSUER } from "@bouncer/client";
 import { newWorkersRpcResponse, RpcTarget } from "capnweb";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -15,14 +16,10 @@ import {
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { AuthDO, type InviteRow } from "./auth/AuthDO.ts";
 import {
-	DEFAULT_BOUNCER_ISSUER,
-	exchangeBouncerWebCode,
-	pollBouncerDeviceFlow,
+	mintBouncerSession,
 	signPkceCookie,
-	startBouncerDeviceFlow,
-	startBouncerWebAuth,
+	toDeviceLoginStart,
 	verifyPkceCookie,
-	type BouncerConfig,
 } from "./auth/bouncer.ts";
 import { verifyJwt, type AuthJwtClaims } from "./auth/crypto.ts";
 import {
@@ -1646,19 +1643,18 @@ export default {
 
 		const authStub = env.AUTH_DO.getByName("global") as unknown as DurableObjectStub<AuthDO>;
 
-		const buildBouncerConfig = (): BouncerConfig => {
-			const admins = (env.ALLOWED_EMAILS || "")
-				.split(/[\s,;]+/)
-				.map((s) => s.trim().toLowerCase())
-				.filter(Boolean);
-			return {
+		const createBouncerClient = (): BouncerClient =>
+			new BouncerClient({
 				issuer: env.BOUNCER_ISSUER || DEFAULT_BOUNCER_ISSUER,
 				origin: url.origin,
+				redirectUri: `${url.origin}/auth/bouncer/callback`,
 				waitlist: String(env.BOUNCER_WAITLIST || "") === "true",
-				admins,
+				admins: (env.ALLOWED_EMAILS || "")
+					.split(/[\s,;]+/)
+					.map((s) => s.trim().toLowerCase())
+					.filter(Boolean),
 				requestUsername: true,
-			};
-		};
+			});
 
 		// Public Bouncer OIDC Web PKCE Redirect Flow (for https://openspeak.semistrict.com PWA)
 		if (request.method === "GET" && url.pathname === "/auth/bouncer/login") {
@@ -1667,16 +1663,11 @@ export default {
 				return errorResponse("Server auth is not configured (JWT_SECRET missing).", 500);
 			}
 			try {
-				const redirectUri = `${url.origin}/auth/bouncer/callback`;
-				const started = await startBouncerWebAuth({
-					config: buildBouncerConfig(),
-					redirectUri,
-				});
+				const started = await createBouncerClient().createAuthorizationUrl();
 				const cookieVal = await signPkceCookie(
 					{
 						state: started.state,
 						codeVerifier: started.codeVerifier,
-						configId: started.configId,
 						exp: Math.floor(Date.now() / 1000) + 600,
 					},
 					jwtSecret,
@@ -1694,7 +1685,7 @@ export default {
 				return new Response(null, {
 					status: 302,
 					headers: {
-						Location: started.authorizeUrl,
+						Location: started.url,
 						"Set-Cookie": cookieAttrs,
 						"Cache-Control": "no-store",
 					},
@@ -1743,18 +1734,15 @@ export default {
 			}
 
 			try {
-				const result = await exchangeBouncerWebCode({
-					config: buildBouncerConfig(),
+				const auth = await createBouncerClient().exchangeCode({
 					code,
-					redirectUri: `${url.origin}/auth/bouncer/callback`,
 					codeVerifier: pkce.codeVerifier,
-					configId: pkce.configId,
-					jwtSecret,
 				});
+				const session = await mintBouncerSession(auth, jwtSecret);
 				return new Response(null, {
 					status: 302,
 					headers: {
-						Location: `${url.origin}/#bouncer_token=${encodeURIComponent(result.token)}`,
+						Location: `${url.origin}/#bouncer_token=${encodeURIComponent(session.token)}`,
 						"Set-Cookie": clearCookie,
 						"Cache-Control": "no-store",
 					},
@@ -1769,8 +1757,9 @@ export default {
 		// Public Bouncer OIDC Device Flow routes (Post-Quantum ML-DSA-65 verified)
 		if (request.method === "POST" && url.pathname === "/auth/bouncer/device/start") {
 			try {
-				const started = await startBouncerDeviceFlow(buildBouncerConfig());
-				return jsonResponse({ ok: true, ...started });
+				// OpenSpeak mints its own session JWT and never uses Bouncer refresh tokens.
+				const started = await createBouncerClient().startDeviceLogin({ offlineAccess: false });
+				return jsonResponse({ ok: true, ...toDeviceLoginStart(started) });
 			} catch (err) {
 				return errorResponse(
 					err instanceof Error ? err.message : "Could not start Bouncer login.",
@@ -1784,22 +1773,18 @@ export default {
 			if (!jwtSecret) {
 				return errorResponse("Server auth is not configured (JWT_SECRET missing).", 500);
 			}
-			const body = (await request.json().catch(() => ({}))) as {
-				deviceCode?: string;
-				configId?: string;
-			};
+			const body = (await request.json().catch(() => ({}))) as { deviceCode?: string };
 			const deviceCode = body.deviceCode?.trim();
 			if (!deviceCode) {
 				return errorResponse("deviceCode is required.", 400);
 			}
 			try {
-				const result = await pollBouncerDeviceFlow({
-					config: buildBouncerConfig(),
-					deviceCode,
-					configId: body.configId?.trim() || undefined,
-					jwtSecret,
-				});
-				return jsonResponse({ ok: true, ...result });
+				const poll = await createBouncerClient().pollDeviceLoginOnce({ deviceCode });
+				if (poll.status === "pending") {
+					return jsonResponse({ ok: true, status: "pending", interval: poll.intervalSec });
+				}
+				const session = await mintBouncerSession(poll.result, jwtSecret);
+				return jsonResponse({ ok: true, status: "approved", ...session });
 			} catch (err) {
 				return errorResponse(
 					err instanceof Error ? err.message : "Bouncer login verification failed.",

@@ -15,7 +15,7 @@ An open-source, real-time voice language-learning companion for **macOS** (Elect
 ## Monorepo Layout
 
 - `packages/core` — Shared TypeScript protocol, CEFR & FSRS-5 pedagogy, context harness, and DO sync client
-- `worker` — Cloudflare Worker + SQLite Durable Objects (`OpenSpeakDO`, `AuthDO`), `pi-durable` agents, Bouncer auth, and Realtime TTS
+- `worker` — Cloudflare Worker + SQLite Durable Objects (`OpenSpeakDO`, `AuthDO`), `pi-durable` agents, Bouncer auth (via the [`@bouncer/client`](https://bouncer.semistrict.com/docs/typescript) SDK, resolved from Bouncer's own registry per `worker/.npmrc`), and Realtime TTS
 - `desktop` — macOS Electron companion app
 - `mobile` — Expo / React Native iOS app
 

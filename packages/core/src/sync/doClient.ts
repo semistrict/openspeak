@@ -34,7 +34,6 @@ export interface BouncerDeviceStartResult {
   verificationUriComplete: string;
   expiresIn: number;
   interval: number;
-  configId: string;
 }
 
 export type BouncerDevicePollResult =
@@ -119,25 +118,30 @@ export async function startBouncerDeviceLogin(
   const data = (await res.json().catch(() => ({}))) as Partial<BouncerDeviceStartResult> & {
     error?: string;
   };
-  if (!res.ok || !data.deviceCode || !data.userCode) {
+  if (
+    !res.ok ||
+    !data.deviceCode ||
+    !data.userCode ||
+    !data.verificationUri ||
+    !data.verificationUriComplete ||
+    typeof data.expiresIn !== 'number' ||
+    typeof data.interval !== 'number'
+  ) {
     throw new Error(data.error || `Could not start Bouncer sign-in (${res.status}).`);
   }
   return {
     deviceCode: data.deviceCode,
     userCode: data.userCode,
-    verificationUri: data.verificationUri || 'https://bouncer.semistrict.com/device',
-    verificationUriComplete:
-      data.verificationUriComplete ||
-      `https://bouncer.semistrict.com/device?user_code=${encodeURIComponent(data.userCode)}`,
-    expiresIn: typeof data.expiresIn === 'number' ? data.expiresIn : 600,
-    interval: typeof data.interval === 'number' ? data.interval : 3,
-    configId: data.configId || '',
+    verificationUri: data.verificationUri,
+    verificationUriComplete: data.verificationUriComplete,
+    expiresIn: data.expiresIn,
+    interval: data.interval,
   };
 }
 
 export async function pollBouncerDeviceLogin(
   config: ModelEnvConfig,
-  params: { deviceCode: string; configId?: string },
+  params: { deviceCode: string },
 ): Promise<BouncerDevicePollResult> {
   const url = endpoint(config, '/auth/bouncer/device/poll');
   if (!url) {
@@ -146,10 +150,7 @@ export async function pollBouncerDeviceLogin(
   const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      deviceCode: params.deviceCode,
-      ...(params.configId ? { configId: params.configId } : {}),
-    }),
+    body: JSON.stringify({ deviceCode: params.deviceCode }),
   });
   const data = (await res.json().catch(() => ({}))) as {
     status?: 'pending' | 'approved';

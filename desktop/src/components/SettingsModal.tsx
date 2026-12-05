@@ -193,7 +193,6 @@ export function SettingsModal({
       try {
         const res = await pollBouncerDeviceLogin(config, {
           deviceCode: bouncerSession.deviceCode,
-          configId: bouncerSession.configId,
         });
         if (cancelled) {
           return;
