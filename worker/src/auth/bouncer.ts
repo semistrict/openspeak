@@ -1,33 +1,36 @@
 /**
  * OpenSpeak glue on top of `@bouncer/client` for Bouncer (`https://bouncer.semistrict.com`).
  *
- * The SDK owns the Bouncer app protocol: `/.well-known/bouncer.json` (OpenSpeak's ML-DSA-65
- * origin key plus its policy sealed to Bouncer), client assertions on token requests, PKCE
- * authorization URLs, code exchange, RFC 8628 device authorization and single-step polling, and
- * ML-DSA-65 `id_token` verification against Bouncer's JWKS. This module holds only what is
- * specific to OpenSpeak:
+ * The SDK's web layer (`handleRequest` / `getSession`) owns every Bouncer route:
+ * `/.well-known/bouncer.json` (OpenSpeak's ML-DSA-65 origin key plus its policy sealed to
+ * Bouncer), web sign-in under `/auth/bouncer/*` (PKCE, client assertion, sealed session cookie),
+ * and device login for the native apps (`/auth/bouncer/device/*`, token mode). This module holds
+ * only what is specific to OpenSpeak:
  *
  * - OpenSpeak's client config and policy;
- * - the device-login shape OpenSpeak's apps consume;
- * - minting an OpenSpeak session JWT from a verified Bouncer sign-in;
- * - the HMAC-signed cookie that carries PKCE state across the web redirect.
+ * - trading a Bouncer session for an OpenSpeak session JWT, which every client (web, native,
+ *   Cap'n Web RPC) sends as its bearer token, the same as a magic-link sign-in.
  */
 
 import {
 	BouncerClient,
 	DEFAULT_BOUNCER_ISSUER,
-	base64UrlDecode,
-	base64UrlEncode,
-	decodeBase64UrlJson,
-	type BouncerAuthResult,
+	WELL_KNOWN_BOUNCER_PATH,
 	type BouncerClientConfig,
-	type DeviceAuthorizationResponse,
+	type BouncerUser,
 } from "@bouncer/client";
 import { signJwt } from "./crypto.ts";
 
-const encoder = new TextEncoder();
+/** Where the SDK serves sign-in, sign-out, and device login. */
+const BOUNCER_BASE_PATH = "/auth/bouncer";
 
-/** The Worker bindings OpenSpeak's Bouncer client is built from. */
+/**
+ * Where a Bouncer session becomes an OpenSpeak session: browsers land here after signing in
+ * (`GET`, session cookie) and native apps call it after device login (`POST`, bearer session).
+ */
+export const OPENSPEAK_SESSION_PATH = "/auth/bouncer-session";
+
+/** The Worker bindings OpenSpeak's Bouncer integration is built from. */
 export interface BouncerEnv {
 	BOUNCER_ISSUER?: string;
 	BOUNCER_WAITLIST?: string;
@@ -35,6 +38,7 @@ export interface BouncerEnv {
 	BOUNCER_ORIGIN_SEED: string;
 	/** Admin emails, separated by commas, semicolons, or whitespace. */
 	ALLOWED_EMAILS?: string;
+	JWT_SECRET?: string;
 }
 
 export function bouncerIssuer(env: Pick<BouncerEnv, "BOUNCER_ISSUER">): string {
@@ -46,12 +50,10 @@ export function isBouncerWaitlistEnabled(env: Pick<BouncerEnv, "BOUNCER_WAITLIST
 }
 
 /**
- * OpenSpeak's Bouncer client for `origin`, which is also its OAuth `client_id`. It holds the
- * origin key, so it serves `bouncer.json` and signs a client assertion on code exchange.
+ * OpenSpeak's Bouncer client for `origin`, which is also its OAuth `client_id`.
  *
- * `nativeClients` is on because the Worker runs the device flow on behalf of OpenSpeak's native
- * apps; Bouncer only allows the device grant for an origin whose policy enables native clients.
- * `fetch`/`cache` are for tests.
+ * `nativeClients` and `deviceLogin` are on because OpenSpeak's native apps sign in with the
+ * device flow through the Worker. `fetch`/`cache` are for tests.
  */
 export function createBouncerClient(
 	env: BouncerEnv,
@@ -62,7 +64,7 @@ export function createBouncerClient(
 		issuer: bouncerIssuer(env),
 		origin,
 		originKey: { seed: env.BOUNCER_ORIGIN_SEED },
-		redirectUri: `${origin}/auth/bouncer/callback`,
+		redirectUri: `${origin}${BOUNCER_BASE_PATH}/callback`,
 		name: "OpenSpeak",
 		waitlist: isBouncerWaitlistEnabled(env),
 		admins: (env.ALLOWED_EMAILS || "")
@@ -71,29 +73,93 @@ export function createBouncerClient(
 			.filter(Boolean),
 		requestUsername: true,
 		nativeClients: true,
+		web: {
+			basePath: BOUNCER_BASE_PATH,
+			deviceLogin: true,
+			afterLoginPath: OPENSPEAK_SESSION_PATH,
+		},
 		...overrides,
 	});
 }
 
-/** The device-login start payload OpenSpeak's apps consume (`packages/core` `doClient.ts`). */
-export interface DeviceLoginStart {
-	deviceCode: string;
-	userCode: string;
-	verificationUri: string;
-	verificationUriComplete: string;
-	expiresIn: number;
-	interval: number;
+/**
+ * Serves every Bouncer route plus {@link OPENSPEAK_SESSION_PATH}; `null` for any other path.
+ */
+export async function handleBouncerRequest(
+	request: Request,
+	env: BouncerEnv,
+	overrides: Pick<BouncerClientConfig, "fetch" | "cache"> = {},
+): Promise<Response | null> {
+	const url = new URL(request.url);
+	if (url.pathname !== WELL_KNOWN_BOUNCER_PATH && !url.pathname.startsWith(BOUNCER_BASE_PATH)) {
+		return null;
+	}
+	const bouncer = createBouncerClient(env, url.origin, overrides);
+	if (url.pathname === OPENSPEAK_SESSION_PATH) {
+		return openSpeakSessionResponse(request, bouncer, env.JWT_SECRET?.trim());
+	}
+	return bouncer.handleRequest(request);
 }
 
-export function toDeviceLoginStart(res: DeviceAuthorizationResponse): DeviceLoginStart {
-	return {
-		deviceCode: res.device_code,
-		userCode: res.user_code,
-		verificationUri: res.verification_uri,
-		verificationUriComplete: res.verification_uri_complete,
-		expiresIn: res.expires_in,
-		interval: res.interval,
-	};
+function jsonNoStore(body: unknown, status = 200): Response {
+	return Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
+}
+
+/** A redirect to the web app with `fragment`, which `consumeBouncerCallbackHash` reads. */
+function landInWebApp(origin: string, fragment: string, setCookie: string[] = []): Response {
+	const headers = new Headers({ Location: `${origin}/#${fragment}`, "Cache-Control": "no-store" });
+	for (const cookie of setCookie) {
+		headers.append("Set-Cookie", cookie);
+	}
+	return new Response(null, { status: 302, headers });
+}
+
+async function openSpeakSessionResponse(
+	request: Request,
+	bouncer: BouncerClient,
+	jwtSecret: string | undefined,
+): Promise<Response> {
+	const { origin, searchParams } = new URL(request.url);
+	const notConfigured = "Server auth is not configured (JWT_SECRET missing).";
+
+	if (request.method === "GET") {
+		const failure = searchParams.get("bouncer_error");
+		if (failure) {
+			return landInWebApp(
+				origin,
+				`auth_error=${encodeURIComponent(`Bouncer sign-in failed: ${failure}`)}`,
+			);
+		}
+		if (!jwtSecret) {
+			return landInWebApp(origin, `auth_error=${encodeURIComponent(notConfigured)}`);
+		}
+		const { user, setCookie } = await bouncer.getSession(request);
+		if (!user) {
+			return landInWebApp(
+				origin,
+				`auth_error=${encodeURIComponent("Bouncer sign-in did not complete. Please try again.")}`,
+				setCookie,
+			);
+		}
+		const session = await mintBouncerSession(user, jwtSecret);
+		return landInWebApp(origin, `bouncer_token=${encodeURIComponent(session.token)}`, setCookie);
+	}
+
+	if (request.method === "POST") {
+		if (!jwtSecret) {
+			return jsonNoStore({ error: notConfigured }, 500);
+		}
+		const { user } = await bouncer.getSession(request);
+		if (!user) {
+			return jsonNoStore(
+				{ error: "Bouncer session is missing or expired. Please sign in again." },
+				401,
+			);
+		}
+		return jsonNoStore({ ok: true, ...(await mintBouncerSession(user, jwtSecret)) });
+	}
+
+	return new Response(null, { status: 405, headers: { Allow: "GET, POST" } });
 }
 
 export interface BouncerSession {
@@ -106,28 +172,25 @@ export interface BouncerSession {
 	};
 }
 
-/** A claim value as a trimmed, non-empty string, or `undefined`. */
-function stringClaim(value: unknown): string | undefined {
-	return typeof value === "string" && value.trim() ? value.trim() : undefined;
+/** A trimmed, non-empty string, or `undefined`. */
+function nonEmpty(value: string | undefined): string | undefined {
+	return value?.trim() || undefined;
 }
 
 /**
- * Mints an OpenSpeak session JWT for a verified Bouncer sign-in. Bouncer never shares the
- * user's email, so the per-app username (or name) stands in as the display handle.
+ * Mints an OpenSpeak session JWT for a signed-in Bouncer user. Bouncer never shares the user's
+ * email, so the per-app username (or name) stands in as the display handle.
  */
 export async function mintBouncerSession(
-	auth: Pick<BouncerAuthResult, "user" | "claims">,
+	bouncerUser: BouncerUser,
 	jwtSecret: string,
 ): Promise<BouncerSession> {
-	const { user: bouncerUser, claims } = auth;
 	const user: BouncerSession["user"] = {
 		id: bouncerUser.sub,
 		email:
-			stringClaim(bouncerUser.username) ??
-			// Legacy non-standard claim, kept as a fallback for older Bouncer tokens.
-			stringClaim(claims.username) ??
-			stringClaim(bouncerUser.name) ??
-			stringClaim(bouncerUser.firstName) ??
+			nonEmpty(bouncerUser.username) ??
+			nonEmpty(bouncerUser.name) ??
+			nonEmpty(bouncerUser.firstName) ??
 			bouncerUser.sub,
 		role: bouncerUser.isAdmin ? "admin" : "member",
 		provider: "bouncer",
@@ -137,67 +200,4 @@ export async function mintBouncerSession(
 		jwtSecret,
 	);
 	return { token, user };
-}
-
-export interface PkceCookiePayload {
-	state: string;
-	codeVerifier: string;
-	exp: number;
-}
-
-async function importCookieKey(secret: string, usage: "sign" | "verify"): Promise<CryptoKey> {
-	return crypto.subtle.importKey(
-		"raw",
-		encoder.encode(secret),
-		{ name: "HMAC", hash: "SHA-256" },
-		false,
-		[usage],
-	);
-}
-
-/**
- * Signs a short-lived HMAC-SHA256 cookie payload for stateless PKCE state tracking.
- */
-export async function signPkceCookie(payload: PkceCookiePayload, secret: string): Promise<string> {
-	const dataB64 = base64UrlEncode(encoder.encode(JSON.stringify(payload)));
-	const key = await importCookieKey(secret, "sign");
-	const sig = await crypto.subtle.sign("HMAC", key, encoder.encode(dataB64));
-	return `${dataB64}.${base64UrlEncode(sig)}`;
-}
-
-export async function verifyPkceCookie(
-	raw: string | undefined,
-	secret: string,
-): Promise<PkceCookiePayload | null> {
-	if (!raw) {
-		return null;
-	}
-	const [dataB64, sigB64, ...rest] = raw.split(".");
-	if (!dataB64 || !sigB64 || rest.length > 0) {
-		return null;
-	}
-	try {
-		const key = await importCookieKey(secret, "verify");
-		const valid = await crypto.subtle.verify(
-			"HMAC",
-			key,
-			base64UrlDecode(sigB64),
-			encoder.encode(dataB64),
-		);
-		if (!valid) {
-			return null;
-		}
-		const parsed = decodeBase64UrlJson<Partial<PkceCookiePayload>>(dataB64);
-		if (
-			!parsed.state ||
-			!parsed.codeVerifier ||
-			typeof parsed.exp !== "number" ||
-			parsed.exp < Math.floor(Date.now() / 1000)
-		) {
-			return null;
-		}
-		return { state: parsed.state, codeVerifier: parsed.codeVerifier, exp: parsed.exp };
-	} catch {
-		return null;
-	}
 }

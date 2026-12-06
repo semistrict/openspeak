@@ -338,17 +338,18 @@ export class SettingsModalController {
     this.stopPolling();
     const intervalMs = Math.max(2, intervalSec) * 1000;
     this.pollTimer = setTimeout(() => {
-      void this.pollBouncerOnce(session);
+      void this.pollBouncerOnce(session, intervalSec);
     }, intervalMs);
   }
 
-  private async pollBouncerOnce(session: BouncerDeviceStartResult): Promise<void> {
-    if (this.disposed || this.host.authUser || this.state.bouncerSession?.deviceCode !== session.deviceCode) {
+  private async pollBouncerOnce(session: BouncerDeviceStartResult, intervalSec: number): Promise<void> {
+    if (this.disposed || this.host.authUser || this.state.bouncerSession?.deviceToken !== session.deviceToken) {
       return;
     }
     try {
       const res = await pollBouncerDeviceLogin(this.host.config, {
-        deviceCode: session.deviceCode,
+        deviceToken: session.deviceToken,
+        interval: intervalSec,
       });
       if (this.disposed) {
         return;

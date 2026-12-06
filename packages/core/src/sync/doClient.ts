@@ -27,8 +27,9 @@ export interface AuthUser {
   provider?: 'bouncer' | 'magic-link';
 }
 
+/** A device login started through the Worker (the SDK keeps the device code sealed in `deviceToken`). */
 export interface BouncerDeviceStartResult {
-  deviceCode: string;
+  deviceToken: string;
   userCode: string;
   verificationUri: string;
   verificationUriComplete: string;
@@ -115,61 +116,94 @@ export async function startBouncerDeviceLogin(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
   });
-  const data = (await res.json().catch(() => ({}))) as Partial<BouncerDeviceStartResult> & {
+  const data = (await res.json().catch(() => ({}))) as {
+    device_token?: string;
+    user_code?: string;
+    verification_uri?: string;
+    verification_uri_complete?: string;
+    expires_in?: number;
+    interval?: number;
     error?: string;
   };
   if (
     !res.ok ||
-    !data.deviceCode ||
-    !data.userCode ||
-    !data.verificationUri ||
-    !data.verificationUriComplete ||
-    typeof data.expiresIn !== 'number' ||
-    typeof data.interval !== 'number'
+    !data.device_token ||
+    !data.user_code ||
+    !data.verification_uri ||
+    typeof data.expires_in !== 'number'
   ) {
     throw new Error(data.error || `Could not start Bouncer sign-in (${res.status}).`);
   }
   return {
-    deviceCode: data.deviceCode,
-    userCode: data.userCode,
-    verificationUri: data.verificationUri,
-    verificationUriComplete: data.verificationUriComplete,
-    expiresIn: data.expiresIn,
-    interval: data.interval,
+    deviceToken: data.device_token,
+    userCode: data.user_code,
+    verificationUri: data.verification_uri,
+    verificationUriComplete:
+      data.verification_uri_complete ??
+      `${data.verification_uri}?code=${encodeURIComponent(data.user_code)}`,
+    expiresIn: data.expires_in,
+    interval: typeof data.interval === 'number' ? data.interval : 5,
   };
 }
 
+/**
+ * Polls a device login once. On approval, trades the Bouncer session for an OpenSpeak session
+ * token (the same bearer token a magic-link sign-in yields) and installs it.
+ */
 export async function pollBouncerDeviceLogin(
   config: ModelEnvConfig,
-  params: { deviceCode: string },
+  params: { deviceToken: string; interval: number },
 ): Promise<BouncerDevicePollResult> {
-  const url = endpoint(config, '/auth/bouncer/device/poll');
-  if (!url) {
+  const pollUrl = endpoint(config, '/auth/bouncer/device/poll');
+  const sessionUrl = endpoint(config, '/auth/bouncer-session');
+  if (!pollUrl || !sessionUrl) {
     throw new Error('Server URL is not configured.');
   }
-  const res = await fetch(url, {
+  const res = await fetch(pollUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ deviceCode: params.deviceCode }),
+    body: JSON.stringify({
+      device_token: params.deviceToken,
+      mode: 'token',
+      interval: params.interval,
+    }),
   });
   const data = (await res.json().catch(() => ({}))) as {
-    status?: 'pending' | 'approved';
+    status?: 'pending' | 'approved' | 'error';
     interval?: number;
+    session?: string;
+    error?: string;
+    error_description?: string;
+  };
+  if (!res.ok || data.status === 'error') {
+    throw new Error(
+      data.error_description || data.error || `Bouncer verification failed (${res.status}).`,
+    );
+  }
+  if (data.status !== 'approved') {
+    return {
+      status: 'pending',
+      interval: typeof data.interval === 'number' ? data.interval : params.interval,
+    };
+  }
+  if (!data.session) {
+    throw new Error('Bouncer approved the sign-in without a session.');
+  }
+
+  const sessionRes = await fetch(sessionUrl, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${data.session}` },
+  });
+  const session = (await sessionRes.json().catch(() => ({}))) as {
     token?: string;
     user?: AuthUser;
     error?: string;
   };
-  if (!res.ok) {
-    throw new Error(data.error || `Bouncer verification failed (${res.status}).`);
+  if (!sessionRes.ok || !session.token || !session.user) {
+    throw new Error(session.error || `Could not finish Bouncer sign-in (${sessionRes.status}).`);
   }
-  if (data.status === 'approved' && data.token && data.user) {
-    setServerAuthToken(data.token);
-    return { status: 'approved', token: data.token, user: data.user };
-  }
-  return {
-    status: 'pending',
-    interval: typeof data.interval === 'number' ? data.interval : 3,
-  };
+  setServerAuthToken(session.token);
+  return { status: 'approved', token: session.token, user: session.user };
 }
 
 export async function requestMagicLink(

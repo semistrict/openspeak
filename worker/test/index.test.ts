@@ -4,7 +4,7 @@ import { newHttpBatchRpcSession } from "capnweb";
 import { expect, it, vi } from "vite-plus/test";
 import { signJwt } from "../src/auth/crypto.ts";
 import type { OpenSpeakState } from "../src/types.ts";
-import { fakeBouncer, requestUrl } from "./fakeBouncer.ts";
+import { fakeBouncer, json, requestUrl } from "./fakeBouncer.ts";
 
 const TEST_JWT_SECRET = "test-jwt-secret-for-vitest-only-do-not-use-in-prod";
 
@@ -93,6 +93,36 @@ it("serves OpenSpeak's sealed Bouncer origin document at /.well-known/bouncer.js
 			request_username: true,
 			native_clients: true,
 		});
+	} finally {
+		vi.stubGlobal("fetch", originalFetch);
+	}
+});
+
+it("serves native device login with the API's CORS headers for the Electron renderer", async () => {
+	const originalFetch = globalThis.fetch;
+	vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+		requestUrl(input) === "https://bouncer.semistrict.com/oauth/device_authorization"
+			? Promise.resolve(
+					json({
+						device_code: "dev_cors",
+						user_code: "WXYZ-1234",
+						verification_uri: "https://bouncer.semistrict.com/device",
+						expires_in: 600,
+						interval: 5,
+					}),
+				)
+			: originalFetch(input, init),
+	);
+	try {
+		const res = await SELF.fetch("https://example.com/auth/bouncer/device/start", {
+			method: "POST",
+			headers: { Origin: "file://", "Content-Type": "application/json" },
+		});
+		expect(res.status).toBe(200);
+		expect(res.headers.get("Access-Control-Allow-Origin")).toBe("*");
+		const body = (await res.json()) as { user_code: string; device_token: string };
+		expect(body.user_code).toBe("WXYZ-1234");
+		expect(body.device_token).toMatch(/^bws1\./);
 	} finally {
 		vi.stubGlobal("fetch", originalFetch);
 	}
