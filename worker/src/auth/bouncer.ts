@@ -53,7 +53,12 @@ export function isBouncerWaitlistEnabled(env: Pick<BouncerEnv, "BOUNCER_WAITLIST
  * OpenSpeak's Bouncer client for `origin`, which is also its OAuth `client_id`.
  *
  * `nativeClients` and `deviceLogin` are on because OpenSpeak's native apps sign in with the
- * device flow through the Worker. `fetch`/`cache` are for tests.
+ * device flow through the Worker. `offlineAccess` is off: a Bouncer session only lives long
+ * enough to mint OpenSpeak's own session JWT, so no refresh token is ever issued.
+ *
+ * CORS is OpenSpeak's API-wide policy (`*`, bearer tokens only), applied by the caller rather
+ * than `web.corsOrigins`: the packaged Electron renderer's origin is `null`.
+ * `fetch`/`cache` are for tests.
  */
 export function createBouncerClient(
 	env: BouncerEnv,
@@ -76,6 +81,7 @@ export function createBouncerClient(
 		web: {
 			basePath: BOUNCER_BASE_PATH,
 			deviceLogin: true,
+			offlineAccess: false,
 			afterLoginPath: OPENSPEAK_SESSION_PATH,
 		},
 		...overrides,

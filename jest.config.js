@@ -7,6 +7,6 @@ module.exports = {
     '<rootDir>/desktop/',
   ],
   transformIgnorePatterns: [
-    'node_modules/(?!(react-native|@react-native|@openspeak/core)/)',
+    'node_modules/(?!(react-native|@react-native|@openspeak/core|@bouncer/client)/)',
   ],
 };

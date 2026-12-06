@@ -168,6 +168,8 @@ describe("Bouncer web sign-in", () => {
 		expect(authorizeUrl.searchParams.get("redirect_uri")).toBe(`${ORIGIN}/auth/bouncer/callback`);
 		expect(authorizeUrl.searchParams.get("code_challenge_method")).toBe("S256");
 		expect(authorizeUrl.searchParams.has("config_id")).toBe(false);
+		// Hand-off only: OpenSpeak mints its own session, so it asks for no refresh token.
+		expect(authorizeUrl.searchParams.get("scope")).toBe("openid");
 
 		const state = authorizeUrl.searchParams.get("state") ?? "";
 		const callback = await worker.request(
@@ -230,6 +232,15 @@ describe("Bouncer web sign-in", () => {
 		);
 	});
 
+	it("lands a callback without its sign-in state in the web app as an auth error", async () => {
+		const worker = openspeakWorker(fakeBouncer("web-k4"));
+		const callback = await worker.request("/auth/bouncer/callback?code=c1&state=never-started");
+		expect(callback.status).toBe(302);
+		expect(callback.headers.get("Location")).toBe(
+			`${ORIGIN}${OPENSPEAK_SESSION_PATH}?bouncer_error=invalid_state`,
+		);
+	});
+
 	it("lands in the web app with an auth error when there is no Bouncer session", async () => {
 		const landing = await openspeakWorker(fakeBouncer("web-k3")).request(OPENSPEAK_SESSION_PATH);
 		expect(landing.headers.get("Location")).toBe(
@@ -284,6 +295,7 @@ describe("Native device login through the Worker", () => {
 		// The device code stays sealed inside device_token.
 		expect(JSON.stringify(started)).not.toContain("dev_999");
 		expect(deviceForm.get("client_id")).toBe(ORIGIN);
+		expect(deviceForm.get("scope")).toBe("openid");
 
 		const poll = { device_token: started.device_token, mode: "token" };
 		expect(await (await worker.postJson("/auth/bouncer/device/poll", poll)).json()).toEqual({
@@ -365,18 +377,30 @@ describe("Native device login through the Worker", () => {
 		);
 		const tampered = `${headerB64}.${forgedPayload}.${sigB64}`;
 
-		await expect(
-			startAndApprove(bouncer, () => json({ id_token: tampered, access_token: "at_1" })),
-		).rejects.toThrow("ID token signature verification failed");
+		const res = await startAndApprove(bouncer, () =>
+			json({ id_token: tampered, access_token: "at_1" }),
+		);
+		expect(res.status).toBe(502);
+		expect(await res.json()).toEqual({
+			status: "error",
+			error: "invalid_signature",
+			error_description: "ID token signature verification failed",
+		});
 	});
 
 	it("rejects an approved id_token without a subject", async () => {
 		const bouncer = fakeBouncer("k-nosub");
 		const idToken = bouncer.sign(idTokenClaims({ app_role: "admin" }));
 
-		await expect(
-			startAndApprove(bouncer, () => json({ id_token: idToken, access_token: "at_1" })),
-		).rejects.toThrow("ID token is missing sub claim");
+		const res = await startAndApprove(bouncer, () =>
+			json({ id_token: idToken, access_token: "at_1" }),
+		);
+		expect(res.status).toBe(502);
+		expect(await res.json()).toEqual({
+			status: "error",
+			error: "invalid_token",
+			error_description: "ID token is missing sub claim",
+		});
 	});
 
 	it("passes Bouncer's terminal device-code errors through to the app", async () => {

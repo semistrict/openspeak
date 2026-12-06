@@ -18,6 +18,7 @@ import {
   type ListeningBriefing,
   type PedagogySnapshot,
 } from '../types';
+import { BouncerTokenClient, type TokenDeviceLogin } from '@bouncer/client/token';
 import { withUserRpc, type RpcRemoteStatePayload } from './rpcClient';
 
 export interface AuthUser {
@@ -27,15 +28,8 @@ export interface AuthUser {
   provider?: 'bouncer' | 'magic-link';
 }
 
-/** A device login started through the Worker (the SDK keeps the device code sealed in `deviceToken`). */
-export interface BouncerDeviceStartResult {
-  deviceToken: string;
-  userCode: string;
-  verificationUri: string;
-  verificationUriComplete: string;
-  expiresIn: number;
-  interval: number;
-}
+/** A device login started through the Worker (the device code stays sealed in `deviceToken`). */
+export type BouncerDeviceStartResult = TokenDeviceLogin;
 
 export type BouncerDevicePollResult =
   | { status: 'pending'; interval: number }
@@ -105,45 +99,17 @@ function withTimeout<T>(promise: Promise<T>, ms: number, timeoutMessage: string)
 
 // ---- Public Auth Bootstrap Endpoints (Pre-session OAuth / Magic Link) ----
 
-export async function startBouncerDeviceLogin(
-  config: ModelEnvConfig,
-): Promise<BouncerDeviceStartResult> {
-  const url = endpoint(config, '/auth/bouncer/device/start');
-  if (!url) {
+/** The Worker's Bouncer device-login routes (the SDK's token mode under `/auth/bouncer`). */
+function bouncerTokenClient(config: ModelEnvConfig): BouncerTokenClient {
+  const appOrigin = config.tokenServerUrl.trim();
+  if (!appOrigin) {
     throw new Error('Server URL is not configured.');
   }
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-  });
-  const data = (await res.json().catch(() => ({}))) as {
-    device_token?: string;
-    user_code?: string;
-    verification_uri?: string;
-    verification_uri_complete?: string;
-    expires_in?: number;
-    interval?: number;
-    error?: string;
-  };
-  if (
-    !res.ok ||
-    !data.device_token ||
-    !data.user_code ||
-    !data.verification_uri ||
-    typeof data.expires_in !== 'number'
-  ) {
-    throw new Error(data.error || `Could not start Bouncer sign-in (${res.status}).`);
-  }
-  return {
-    deviceToken: data.device_token,
-    userCode: data.user_code,
-    verificationUri: data.verification_uri,
-    verificationUriComplete:
-      data.verification_uri_complete ??
-      `${data.verification_uri}?code=${encodeURIComponent(data.user_code)}`,
-    expiresIn: data.expires_in,
-    interval: typeof data.interval === 'number' ? data.interval : 5,
-  };
+  return new BouncerTokenClient({ appOrigin, basePath: '/auth/bouncer' });
+}
+
+export function startBouncerDeviceLogin(config: ModelEnvConfig): Promise<BouncerDeviceStartResult> {
+  return bouncerTokenClient(config).startDeviceLogin();
 }
 
 /**
@@ -154,53 +120,26 @@ export async function pollBouncerDeviceLogin(
   config: ModelEnvConfig,
   params: { deviceToken: string; interval: number },
 ): Promise<BouncerDevicePollResult> {
-  const pollUrl = endpoint(config, '/auth/bouncer/device/poll');
-  const sessionUrl = endpoint(config, '/auth/bouncer-session');
-  if (!pollUrl || !sessionUrl) {
-    throw new Error('Server URL is not configured.');
-  }
-  const res = await fetch(pollUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      device_token: params.deviceToken,
-      mode: 'token',
-      interval: params.interval,
-    }),
-  });
-  const data = (await res.json().catch(() => ({}))) as {
-    status?: 'pending' | 'approved' | 'error';
-    interval?: number;
-    session?: string;
-    error?: string;
-    error_description?: string;
-  };
-  if (!res.ok || data.status === 'error') {
-    throw new Error(
-      data.error_description || data.error || `Bouncer verification failed (${res.status}).`,
-    );
-  }
-  if (data.status !== 'approved') {
-    return {
-      status: 'pending',
-      interval: typeof data.interval === 'number' ? data.interval : params.interval,
-    };
-  }
-  if (!data.session) {
-    throw new Error('Bouncer approved the sign-in without a session.');
+  const poll = await bouncerTokenClient(config).pollDeviceLoginOnce(params);
+  if (poll.status === 'pending') {
+    return { status: 'pending', interval: poll.interval };
   }
 
-  const sessionRes = await fetch(sessionUrl, {
+  const sessionUrl = endpoint(config, '/auth/bouncer-session');
+  if (!sessionUrl) {
+    throw new Error('Server URL is not configured.');
+  }
+  const res = await fetch(sessionUrl, {
     method: 'POST',
-    headers: { Authorization: `Bearer ${data.session}` },
+    headers: { Authorization: `Bearer ${poll.session.token}` },
   });
-  const session = (await sessionRes.json().catch(() => ({}))) as {
+  const session = (await res.json().catch(() => ({}))) as {
     token?: string;
     user?: AuthUser;
     error?: string;
   };
-  if (!sessionRes.ok || !session.token || !session.user) {
-    throw new Error(session.error || `Could not finish Bouncer sign-in (${sessionRes.status}).`);
+  if (!res.ok || !session.token || !session.user) {
+    throw new Error(session.error || `Could not finish Bouncer sign-in (${res.status}).`);
   }
   setServerAuthToken(session.token);
   return { status: 'approved', token: session.token, user: session.user };
