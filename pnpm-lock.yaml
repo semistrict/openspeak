@@ -165,8 +165,8 @@ importers:
   packages/core:
     dependencies:
       '@bouncer/client':
-        specifier: file:/Users/ramon/.cache/bouncer-sdk/bouncer-client-0.5.0-640845c.tgz
-        version: file:../../../../.cache/bouncer-sdk/bouncer-client-0.5.0-640845c.tgz
+        specifier: ^0.6.0
+        version: 0.6.0
       capnweb:
         specifier: ^0.13.1
         version: 0.13.1
@@ -873,9 +873,8 @@ packages:
   '@bcoe/v8-coverage@0.2.3':
     resolution: {integrity: sha512-0hYQ8SB4Db5zvZB4axdMHGwEaQjkZzFjQiN9LVYvIFB2nSUHW9tYpxWriPrWDASIxiaXax83REcLxuSdnGPZtw==}
 
-  '@bouncer/client@file:../../../../.cache/bouncer-sdk/bouncer-client-0.5.0-640845c.tgz':
-    resolution: {integrity: sha512-vEbusdMQ8o5iGPD5d9hSO5gwX7Oinvso7+eIaL2rCN1vBzoT33/u+CwI3v/ptPqhMdNMvMpmOgvpVaZOdR3KCw==, tarball: file:../../../../.cache/bouncer-sdk/bouncer-client-0.5.0-640845c.tgz}
-    version: 0.5.0
+  '@bouncer/client@0.6.0':
+    resolution: {integrity: sha512-tpUwgMbz3sIWR5JljJprujNalqTEaYwixEuZa0YRlIFW4FCfBXKDmf2FUplhNdIWPFzcXuRfh9G/Dli735cqJw==}
 
   '@electron/get@2.0.3':
     resolution: {integrity: sha512-Qkzpg2s9GnVV2I2BjRksUi43U5e6+zaQMcjoJy0C+C5oxaKl+fmckGDQFtRpZpZV0NQekuZZ+tGz7EA9TVnQtQ==}
@@ -6221,7 +6220,7 @@ snapshots:
 
   '@bcoe/v8-coverage@0.2.3': {}
 
-  '@bouncer/client@file:../../../../.cache/bouncer-sdk/bouncer-client-0.5.0-640845c.tgz':
+  '@bouncer/client@0.6.0':
     dependencies:
       '@noble/post-quantum': 0.7.1
 
