@@ -24,7 +24,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@bouncer/client": "file:/Users/ramon/.cache/bouncer-sdk/bouncer-client-0.5.0-fe1ee22.tgz",
+    "@bouncer/client": "file:/Users/ramon/.cache/bouncer-sdk/bouncer-client-0.5.0-640845c.tgz",
     "capnweb": "^0.13.1"
   }
 }
